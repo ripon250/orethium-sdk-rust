@@ -1,6 +1,6 @@
-# Build 21 · Replace a signing operator
+# Build 22 · Replace a signing operator
 
-Use this procedure only on the standalone private Rust network. Start with [independent enrollment](NATIVE-21.md#enrollment-and-trust). Keep all hosts on a mutually reachable private IPv4 network. Keep each RPC listener on loopback. Use the same compatible binary on every validator and reader before issuing the first Build 21 handoff.
+Use this procedure only on the standalone private Rust network. Start with [independent enrollment](NATIVE-22.md#enrollment-and-trust). Keep all hosts on a mutually reachable private IPv4 network. Keep each RPC listener on loopback. Use the same compatible binary on every validator and reader before issuing the first Build 22 handoff.
 
 | Fixed rule | Four seats | Seven seats |
 |---|---:|---:|
@@ -14,7 +14,7 @@ The bond, its penalties and its accrued owner rewards stay in the same seat. The
 
 ## Check the running network
 
-Run the following on each machine with the local RPC helper from the [native guide](NATIVE-21.md#local-rpc-and-websocket-heads). Change its loopback port to the one assigned to that seat. Every probe contacts only the configured peers.
+Run the following on each machine with the local RPC helper from the [native guide](NATIVE-22.md#local-rpc-and-websocket-heads). Change its loopback port to the one assigned to that seat. Every probe contacts only the configured peers.
 
 ~~~powershell
 Invoke-OrethiumLocalRpc oth_sync
@@ -100,7 +100,7 @@ Repeat **adopt** for each retained seat. It writes only a public committee file 
 
 ## Check attendance, stake and rewards
 
-Optional check-ins on new Build 21 handoffs require the current operator's key under **checkin-v2**. Genesis and historical enrollments retain the previous **checkin-v1** rules for replay. A certified switch to the new policy cannot revert. An existing check-in for the same seat still counts for the current epoch. To generate an attendance transaction, stop just that seat after synchronizing, then run the following command.
+Optional check-ins on new Build 22 handoffs require the current operator's key under **checkin-v2**. Genesis and historical enrollments retain the previous **checkin-v1** rules for replay. A certified switch to the new policy cannot revert. An existing check-in for the same seat still counts for the current epoch. To generate an attendance transaction, stop just that seat after synchronizing, then run the following command.
 
 ~~~powershell
 $checkin = Read-OperatorSecret seat1 | oth node checkin seat1 $target
@@ -130,3 +130,7 @@ cargo test --release --locked --manifest-path rust/Cargo.toml node::recovery
 ~~~
 
 These exercises use disposable local processes and loopback addresses. They cover rotation, independently signed readiness, altered signatures, quorum loss, recovery, activation, historical key rejection, stake and reward accounting. They do not demonstrate separate physical failure domains, remove the need for rollback protection or establish public-network safety.
+
+## Additional Build 22 commands
+
+For private replacement, review the [signed admission plan](ADMISSION-22.md) before authorizing a handoff. The governed procedure is optional. Participants must agree to use it. For local testing with one administrative password, see [direct Rust supervision](BUILD-22.md#run-a-local-committee-entirely-in-rust). Never give the local supervisor an independently administered operator vault.

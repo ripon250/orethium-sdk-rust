@@ -7,6 +7,12 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead, Read, Write};
 
 #[cfg(feature = "node")]
+#[path = "explorer.rs"]
+mod dashboard;
+#[cfg(feature = "node")]
+pub use dashboard::explorer;
+
+#[cfg(feature = "node")]
 #[path = "reader.rs"]
 mod gateway;
 #[cfg(feature = "node")]
@@ -119,6 +125,7 @@ impl Sources {
                 | "oth_getContract"
                 | "oth_recentBlocks"
                 | "oth_getReceiptSummary"
+                | "oth_reconcileTransfers"
                 | "oth_getActivity"
                 | "oth_getMining"
         ) {
@@ -150,7 +157,13 @@ impl Sources {
                 };
                 json!({"head":progress,"emission":emission,"epoch":state["economy"]["epoch"],"bits":state["difficulty"]["bits"].as_u64().unwrap_or(18)})
             }
-            ("oth_recentBlocks" | "oth_getActivity" | "oth_getReceiptSummary", _) => {
+            (
+                "oth_recentBlocks"
+                | "oth_getActivity"
+                | "oth_getReceiptSummary"
+                | "oth_reconcileTransfers",
+                _,
+            ) => {
                 let Some(recent) = self.replica.recent.as_ref() else {
                     return failure(id, -32002, "Missing index");
                 };

@@ -1,6 +1,6 @@
 # Orethium Rust node tools
 
-Build 21 includes a standalone loopback validator network, durable vote journals, authenticated peer sessions, offline wallet bindings and a native GPU search tool. The library supports offline signing, certified replay, native OTH execution and CPU mining. The CLI can also follow a pinned chain and submit candidate proofs to a previously paired local wallet. See the [Build 21 guide](../docs/BUILD-21.md) for instructions, supported actions and limits. Legacy compatibility APIs remain separate from the Suite 04 validator and replica.
+Build 22 includes a standalone loopback validator network, durable vote journals, authenticated peer sessions, offline wallet bindings and a native GPU search tool. The library supports offline signing, certified replay, native OTH execution and CPU mining. The CLI can also follow a pinned chain and submit candidate proofs to a previously paired local wallet. See the [Build 22 guide](../docs/BUILD-22.md) for instructions, supported actions and limits. Legacy compatibility APIs remain separate from the Suite 04 validator and replica.
 
 ## Build and run
 
@@ -15,7 +15,7 @@ cargo run --release --locked -- to-units 12.000001
 cargo run --release --locked -- from-units 12000001
 ```
 
-Start the application network from the project root with `npm run preview`. For `npm start` the standalone Rust operator API defaults to port 23810. Follow docs/BUILD-21.md for native RPC on that separate ledger. In a second terminal, return to this Rust directory and run these PowerShell commands.
+Start the application network from the project root with `npm run preview`. For `npm start` the standalone Rust operator API defaults to port 23810. Follow docs/BUILD-22.md for native RPC on that separate ledger. In a second terminal, return to this Rust directory and run these PowerShell commands.
 
 ```powershell
 $oth = '.\target\release\oth.exe'
@@ -49,6 +49,24 @@ One OTH has 1,000,000 atomic units. The hard cap is 1,000,000,000 OTH. Genesis i
 Use `--show` only on a private, unrecorded terminal. The command refuses to send details to a pipe or redirected file. A terminal can retain scrollback. The address passed on the command line can still appear in process listings, shell history and the local node’s request logs. Account data is public on the ledger. This control reduces incidental exposure in logs.
 
 For scripts that used to parse the command output, switch to `Client::account_pinned` and consume the typed fields in memory. Formatting an `Account` with Rust's debug formatter now hides the fields.
+
+## Read a verified local explorer
+
+Run `oth explorer GENESIS_PIN SOURCE_PORTS LISTEN_PORT [--supervised]` against one to four loopback validator APIs. Obtain the trusted genesis commitment separately from the endpoints. This example uses development validators on ports 23810 and 23811. Change these values to match your own network.
+
+~~~powershell
+$oth = '.\target\release\oth.exe'
+$pin = Read-Host 'Independently verified genesis hash'
+& $oth explorer $pin '23810,23811' 23940
+~~~
+
+After the process prints its ready record, open [the local explorer](http://127.0.0.1:23940/) directly in a browser tab on the same machine. Use the numeric loopback address. A listen port of `0` requests an available port, returned as `port` in the ready record. A supervisor can keep the standard input pipe open with `--supervised` and close it to stop the process.
+
+The native application replays the pinned chain before listening. Each page load refreshes one verified replica and renders a consistent snapshot of its head, seat quorum, projected next leader, OTH issuance, estimated mining reward and up to 12 recent certified blocks. Mining projections depend on the local clock. Select **Refresh** to check for new certificates. If no verified source is available at the accepted tip, the server returns HTTP 503. A lagging source cannot roll back the accepted head.
+
+The explorer serves a single HTML document at `GET /`. It rejects queries, writes, RPC requests, cross-origin browser calls and frame loads. A restrictive content security policy allows only the bundled stylesheet by hash. The page has no scripts, external fonts, wallet access or transaction submission. Use `oth reader` separately for programmatic reads. Keep validator APIs and the explorer bound to loopback.
+
+Run `cargo test --release --locked --lib rpc::dashboard` in this directory to check request filtering, response policy, escaping and exact OTH amounts.
 
 ## Pin a testnet gateway
 

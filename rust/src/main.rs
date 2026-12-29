@@ -9,6 +9,11 @@ use std::{
 };
 
 const HELP: &str = "ORETHIUM LOCAL CLIENT
+  oth cluster serve DIRECTORY COMMITMENT [--supervised]   Run all local validator processes
+  oth cluster audit DIRECTORY COMMITMENT   Replay and compare every local archive
+  oth cluster fund DIRECTORY COMMITMENT ADDRESS SEQUENCE   Send 1000 local test OTH and verify
+  oth node admission-plan DIR PIN NEXT NEXT_PIN CHALLENGE MOTION OUTPUT
+  oth node endorse|accept-seat|governance|authorize-governed DIR PIN NEXT NEXT_PIN PLAN PLAN_SHA256 MOTION REPORTS
   oth node init DIRECTORY SEATS BASE_PORT    Provision a separate four- or seven-seat local chain
   oth node serve SEAT_DIRECTORY COMMITMENT  Run one standalone Rust validator and RPC server
   oth node sign TREASURY_DIRECTORY COMMITMENT SEQUENCE ADDRESS MICRO_OTH  Offline test transfer
@@ -27,7 +32,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth node checkin DIR PIN                          Sign this seat's current attendance only
   oth node snapshot DIR PIN FILE                    Export a public certified snapshot
   oth node bootstrap DIR PIN FILE SHA3_DIGEST       Verify and import a pinned archive
-  Node keys require a private passphrase via standard input. See docs/NATIVE-21.md.
+  Node keys require a private passphrase via standard input. See docs/NATIVE-22.md.
   oth status [GENESIS_HASH]     Read chain status and committee size
   oth account ADDRESS [GENESIS_HASH]  Check an account without printing details
   oth account --show ADDRESS [GENESIS_HASH]  Show holdings on a private terminal
@@ -36,6 +41,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth replica GENESIS_HASH      Validate proposals and certificates over stdio
   oth rpc GENESIS_HASH PORTS    Read pinned state via JSON-RPC over stdio
   oth gateway GENESIS_PIN SOURCE_PORTS LISTEN_PORT  Verify reads and relay signed transactions locally
+  oth explorer GENESIS_PIN SOURCE_PORTS LISTEN_PORT [--supervised]   Read-only local HTML explorer
   oth reader GENESIS_PIN SOURCE_PORTS LISTEN_PORT  Serve verified read-only data over loopback
   oth mine PAIR_FILE GENESIS_HASH THREADS   Run local CPU mining until stopped
   oth proof JOB_FILE THREADS   Solve one offline work ticket or pool job
@@ -95,11 +101,15 @@ fn run() -> Result<()> {
     let params = &args[args.len().min(1)..];
     match (command, params) {
         #[cfg(feature = "node")]
+        ("cluster", args) => orethium_local::cluster::command(args)?,
+        #[cfg(feature = "node")]
         ("node", args) => orethium_local::node::command(args)?,
         ("replica", [pin]) => orethium_local::validator::serve(pin)?,
         ("rpc", [pin, ports]) => orethium_local::rpc::serve(pin, ports)?,
         #[cfg(feature = "node")]
         ("reader", args) => orethium_local::rpc::reader(args)?,
+        #[cfg(feature = "node")]
+        ("explorer", args) => orethium_local::rpc::explorer(args)?,
         #[cfg(feature = "node")]
         ("gateway", args) => orethium_local::rpc::writer(args)?,
         ("mine" | "proof" | "gpu-job" | "gpu-verify" | "gpu-return", args) => {

@@ -91,6 +91,42 @@ fn relay(source: &mut Sources, query: super::Query) -> Value {
         ),
     }
 }
+/// Translate a small fixed set of GET routes into the very same verified
+/// queries as the JSON-RPC reader. Never proxy arbitrary URLs or methods.
+fn projection(shared: &Shared, path: &str) -> Result<(u16, Value)> {
+    let (method, params) = match path {
+        "/api/head" => ("oth_getHead", json!([])),
+        "/api/supply" => ("oth_getSupply", json!([])),
+        "/api/validators" => ("oth_getValidators", json!([])),
+        "/api/mining" => ("oth_getMining", json!([])),
+        "/api/blocks" => ("oth_recentBlocks", json!([25])),
+        "/api/tokens" => ("oth_listTokens", json!(["", 25])),
+        _ => {
+            let Some((kind, id)) = path.strip_prefix("/api/").and_then(|p| p.split_once('/'))
+            else {
+                return Ok((404, json!({"error":"Unknown read endpoint"})));
+            };
+            match kind {
+                "receipt" if crate::views::transaction_id(id) => {
+                    ("oth_getReceiptSummary", json!([id]))
+                }
+                "account" if crate::valid_address(id) => ("oth_getAccount", json!([id])),
+                "portfolio" if crate::valid_address(id) => ("oth_portfolio", json!([id, "", 25])),
+                _ => return Ok((404, json!({"error":"Unknown read endpoint"}))),
+            }
+        }
+    };
+    let request =
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","method":method,"params":params,"id":1}))?;
+    let mut state = shared.lock().map_err(|_| "Replica unavailable")?;
+    state.last_stream_refresh = None;
+    let mut response = state.source.request(&request);
+    if response["error"].is_object() || !response["result"]["head"].is_object() {
+        return Ok((503, json!({"error":"Verified read unavailable"})));
+    }
+    Ok((200, response["result"].take()))
+}
+
 fn receive(socket: &mut TcpStream, shared: &Shared, writable: bool) -> Result<(u16, Value)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut bytes = [0u8; 4096];
@@ -120,7 +156,7 @@ fn receive(socket: &mut TcpStream, shared: &Shared, writable: bool) -> Result<(u
         return Ok((101, Value::Null));
     }
     if header.path != "/rpc" {
-        return Ok((404, json!({"error":"Use POST /rpc"})));
+        return projection(shared, &header.path);
     }
     if header.size >= REQUEST_LIMIT as usize && (!writable || header.size > 3 * 1024 * 1024) {
         return Err(std::io::Error::from(ErrorKind::FileTooLarge).into());

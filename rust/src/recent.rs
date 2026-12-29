@@ -83,6 +83,37 @@ impl Recent {
                     .collect();
                 Ok(json!({"head":head,"oldest":oldest,"blocks":blocks}))
             }
+            ("oth_reconcileTransfers", [Value::Array(ids)]) => {
+                use std::collections::BTreeMap;
+                if !(1..=28).contains(&ids.len()) {
+                    return Err("Invalid batch size".into());
+                }
+                let mut wanted = BTreeMap::new();
+                let mut receipts = Vec::with_capacity(ids.len());
+                for (idx, value) in ids.iter().enumerate() {
+                    let id = value
+                        .as_str()
+                        .filter(|id| transaction_id(id))
+                        .ok_or("Invalid ID")?;
+                    if wanted.insert(id, idx).is_some() {
+                        return Err("Duplicate ID".into());
+                    }
+                    receipts.push(json!({"id":id,"status":"outsideRecentIndex","summary":null}));
+                }
+                // One traversal, in-memory, against a single certified tip.
+                for entry in &self.blocks {
+                    for (row, _) in &entry.rows {
+                        if let Some(idx) = row["id"].as_str().and_then(|id| wanted.remove(id)) {
+                            receipts[idx] = json!({"id":row["id"],"status":"finalized",
+                                "block":entry.header,"summary":row});
+                        }
+                    }
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+                Ok(json!({"head":head,"oldest":oldest,"receipts":receipts}))
+            }
             ("oth_getReceiptSummary", [Value::String(id)]) if transaction_id(id) => {
                 for entry in &self.blocks {
                     if let Some((tx, _)) = entry.rows.iter().find(|(row, _)| row["id"] == *id) {

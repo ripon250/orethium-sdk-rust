@@ -1,4 +1,4 @@
-# Build 21 · Private Rust validator network
+# Build 22 · Private Rust validator network
 
 Orethium and OTH are working names. Use disposable identities, private networks and test assets. Public launch remains disabled. This guide applies to the standalone Rust chain. Keep the application Devnet ledger and its keys separate. Every operator must run a compatible native build before a transition.
 
@@ -95,7 +95,7 @@ oth validate $genesis
 
 ## Rotate signing operators
 
-A dedicated transition block commits the target enrollment and signing keys under the **old** committee's certificate. The new operators sign from the following height. Stake and reward ownership remain with the original bonded seats. Historical evidence is checked against the key active at its reported height. The roster size stays fixed and history is capped at 64 transitions. Every replaced seat needs two fresh signing components and a new transport identity. For individual replacements, signed readiness checks and the new attendance policy, read the [Build 21 operator procedure](OPERATORS-21.md). The steps below rotate all seats.
+A dedicated transition block commits the target enrollment and signing keys under the **old** committee's certificate. The new operators sign from the following height. Stake and reward ownership remain with the original bonded seats. Historical evidence is checked against the key active at its reported height. The roster size stays fixed and history is capped at 64 transitions. Every replaced seat needs two fresh signing components and a new transport identity. For individual replacements, signed readiness checks and the new attendance policy, read the [Build 22 operator procedure](OPERATORS-22.md). The steps below rotate all seats.
 
 1. Have all incoming operators run register with fresh directories, passphrases and operator identities. Collect and authenticate the new registrations as above. Check every host can reach its intended peers over the private network.
 2. Build the new public configuration using the active roster. The treasury and genesis remain unchanged. Distribute next-roster/committee.json and verify the returned target commitment independently.
@@ -106,7 +106,7 @@ oth node successor next-roster 24000 roster $commitment next-registrations.json
 Read-OperatorSecret incoming1 | oth node enroll incoming1 next-roster $target
 ~~~
 
-4. Pause submissions and synchronize the old committee. Check every old seat agrees on the same tip and has no pending vote. Stop the old services and inspect their journals. Prefer [signed readiness and authorize-checked](OPERATORS-21.md#verify-readiness-before-authorizing) across hosts. The manual authorize command below assumes the operators already verified the same head and target independently. Use only one authorization method per seat. A permit is signed, persisted and tied to that exact parent. It restricts the seat's next vote. Inconsistent permits can halt the network. There is no operator override to erase a permit or a reservation.
+4. Pause submissions and synchronize the old committee. Check every old seat agrees on the same tip and has no pending vote. Stop the old services and inspect their journals. Prefer [signed readiness and authorize-checked](OPERATORS-22.md#verify-readiness-before-authorizing) across hosts. The manual authorize command below assumes the operators already verified the same head and target independently. Use only one authorization method per seat. A permit is signed, persisted and tied to that exact parent. It restricts the seat's next vote. Inconsistent permits can halt the network. There is no operator override to erase a permit or a reservation.
 
 ~~~powershell
 Read-OperatorSecret seat1 | oth node inspect seat1 $commitment
@@ -139,3 +139,7 @@ The portable snapshot contains public certificates, pinned genesis, height and t
 If submissions stall, first request oth_sync from each available seat and compare their certified tips. After restoring the required connectivity, request oth_recover. The proposer compares authenticated reservations on the same parent, tries a quorum-capable candidate and preserves prior locks. A conflicting leader may relay a valid result without signing it. An isolated stale reservation can be superseded only by enough unlocked operators. If neither candidate can obtain a valid certificate, such as a fully locked two-against-two split, the service halts. Do not erase a reservation, clone an identity, restore an older disk image or reinitialize a lost journal to obtain another vote.
 
 The local tests cover minority conflicts, safe halting, certified replay, wrong pins, altered snapshots, offline seats and independent operator handoff. They cannot demonstrate physical host independence, protection against complete disk rollback or liveness under every Byzantine partition. Separate server testing, external rollback witnesses, independent security review and public-network readiness assessment remain outstanding.
+
+## Additional Build 22 commands
+
+For private replacement, review the [signed admission plan](ADMISSION-22.md) before authorizing a handoff. The governed procedure is optional. Participants must agree to use it. For local testing with one administrative password, see [direct Rust supervision](BUILD-22.md#run-a-local-committee-entirely-in-rust). Never give the local supervisor an independently administered operator vault.

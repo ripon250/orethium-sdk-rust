@@ -22,6 +22,8 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "admission.rs"]
+mod admission;
 #[path = "checkpoint.rs"]
 mod checkpoint;
 #[path = "http.rs"]
@@ -651,6 +653,14 @@ pub(crate) fn submit_verified(
 
 pub fn command(args: &[String]) -> Result<()> {
     let result = match args {
+        [op, ..]
+            if matches!(
+                op.as_str(),
+                "admission-plan" | "endorse" | "accept-seat" | "governance" | "authorize-governed"
+            ) =>
+        {
+            admission::command(args)?
+        }
         [op, path, id, ip] if op == "register" => vault::register(
             Path::new(path),
             id.parse()?,
@@ -761,6 +771,15 @@ pub fn command(args: &[String]) -> Result<()> {
             base.parse()?,
             &vault::read_password()?,
         )?,
+        [op, path, pin, flag] if op == "serve" && flag == "--supervised" => {
+            let dir = Path::new(path);
+            let cfg = Enrollment::load(dir, pin)?;
+            let password = vault::read_password()?;
+            crate::cluster::watch_parent()?;
+            let identity = vault::open(dir, &cfg, &password)?;
+            drop(password);
+            return serve(dir, cfg, identity);
+        }
         [op, path, pin] if op == "serve" || op == "inspect" => {
             let dir = Path::new(path);
             let cfg = Enrollment::load(dir, pin)?;

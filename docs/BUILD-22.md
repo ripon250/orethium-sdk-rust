@@ -1,20 +1,20 @@
-# Build 21 · Operating Orethium locally
+# Build 22 · Operating Orethium locally
 
 Orethium and OTH are working names for an experimental chain. Use isolated test data and disposable keys. Keep local RPC ports private. No external audit, monetary value, public genesis or production approval is implied.
 
 ## What changed
 
-* The wallet SDK signs up to 48 distinct transfers concurrently. A separate approval API accepts only the signature returned for the original reviewed intent.
-* The opt-in Rust gateway checks pre-signed transfers against a verified state. It replays the returned certificate and reports the exact transaction IDs. The reader remains read-only.
-* A validator can reuse its own execution of an identical signed proposal. A compact finalization message refers to that reservation. A peer without the reservation or without support for the message needs the full block. Voting rules and stored history are unchanged.
-* The [compiler guide](TYPESCRIPT.md) covers test and release tools alongside the 144 application modules. [Operator testing](OPERATORS-21.md) includes recovery and seat replacement.
-* Windows packages check embedded client assets at startup. Android approvals reject stale requests. The Android signing workflow supports separately supplied publisher credentials.
-* Eight roles can attest to offline review evidence with independent Suite 04 keys. See [review packets](REVIEW-21.md) for the evidence format and its limits.
+* Run the validator supervisor, local treasury transfer, archive comparison and browser explorer in Rust without a Node runtime. The existing npm launchers keep their sealed enrollments.
+* The [admission procedure](ADMISSION-22.md) binds incoming and incumbent signatures to one replacement plan and motion. Operators must explicitly issue permits. The handoff still needs its own certified block.
+* Nine GET routes expose verified views on the Rust reader and gateway. The SDK reconciles up to 28 original transaction IDs in one history scan. Each signed payment remains separately verifiable.
+* The [compiler guide](TYPESCRIPT.md) covers strict checking for the application and tooling, including browser scenarios, wallet tests and release checks.
+* Check Windows application integrity offline and verify Android qualification inputs. A new [review command](REVIEW-22.md#check-the-reviewed-downloads) checks every payload against the catalog the reviewers signed.
 
 ## Choose one ledger
 
 | Start | Consensus | Intended use |
 |---|---|---|
+| oth cluster serve | Four or seven separate Rust processes | Direct local enrollment without a Node runtime |
 | npm start or Start-Orethium.cmd | Four native Rust validators by default, seven with OTH_SEATS=7 | Local operator lab with its own genesis, sealed enrollment, native RPC and head events |
 | npm run preview or Start-Preview.cmd | The application network requires Rust execution checks for its four TypeScript validators running on Node.js | Website, wallet, miner pairing, reader and pool dashboard |
 | npm run start:web | As above, without the independent reader or pool | Application development |
@@ -24,10 +24,10 @@ These ledgers have different genesis hashes, treasuries and storage. A credit on
 
 ## Install a trusted executable
 
-Use the full Build 21 source checkout and Node.js 24.21 or newer. On Windows x64 obtain the signed catalog and the Rust tools ZIP from the [same release](https://github.com/ripon250/orethium/releases/tag/v0.11.0-dev.21). Keep the original archives in a separate directory. Verify the files from a trusted checkout before extracting them. For a complete catalog place all sixteen original release assets together.
+Use the full Build 22 source checkout and Node.js 24.21 or newer. On Windows x64 obtain the signed catalog and the Rust tools ZIP from the [same release](https://github.com/ripon250/orethium/releases/tag/v0.11.0-dev.22). Keep the original archives in a separate directory. Verify the files from a trusted checkout before extracting them. For a complete catalog place all sixteen original release assets together.
 
 ```powershell
-node tools/verify-downloads.mjs C:\Downloads\Orethium21
+node tools/verify-downloads.mjs C:\Downloads\Orethium22
 npm run install:native -- C:\OrethiumTools\oth.exe
 npm start
 ```
@@ -50,6 +50,31 @@ $env:OTH_RUST_SHA256=(Get-FileHash rust/target/release/oth.exe -Algorithm SHA256
 
 The supervisor uses current-user DPAPI on Windows by default. Other platforms require OTH_KEY_PASSWORD set to a fresh secret of at least 16 characters before first launch. Use a trusted local secret manager. Keep the password out of source, shell history and logs. An environment variable may be visible to processes with sufficient privileges. The supervisor sends derived bytes through private stdin pipes and omits the password from Rust child environments. Direct operator mode reads a separate 20–1024 byte secret via stdin and does not use this supervisor.
 
+## Run a local committee entirely in Rust
+
+Use a new private directory and a trusted executable. The commands below show arguments. For each key operation, feed one line of 20–1024 passphrase bytes from a trusted secret manager through standard input. Keep secrets out of command arguments. Use the same passphrase for initialization, service and local funding. Each vault is encrypted separately under a shared administrative secret. One host controls every process.
+
+~~~text
+oth node init lab22 4 23800
+oth cluster serve lab22 COMMITMENT
+~~~
+
+Record the enrollment commitment and genesis digest printed by initialization separately. Substitute the first in cluster commands and the second for GENESIS_HASH. To run seven seats, specify 7 at initialization. Reserve base through base+6 for peers and base+10 through base+16 for RPC. Never copy a live signer into another directory.
+
+The supervisor checks each seat number, port and genesis before declaring readiness. Loss of the supervisor closes the private child pipes. For integration, append --supervised and keep the supervisor's own stdin pipe open after the password line. Closing that pipe stops the group. Loss of the 3-of-4 or 5-of-7 process quorum also stops it. The supervisor never recreates failed journals or substitutes a key. Process counts cannot establish peer health.
+
+Run these separately in a second terminal. Only the first needs the passphrase. Funding signs exactly 1,000 test OTH. Supply the next treasury sequence after the address. The transaction ID appears on stderr before submission for reconciliation after interruption. JSON success requires verified finality.
+
+~~~text
+oth cluster fund lab22 COMMITMENT RECIPIENT_ADDRESS 1
+oth cluster audit lab22 COMMITMENT
+oth explorer GENESIS_HASH 23810,23811 19778
+~~~
+
+Pause submissions for the audit. It replays every archive against the pinned genesis, checks supply and state roots and compares the results. A moving tip can cause disagreement. Investigate any mismatch after a quiet retry. This local consistency check cannot substitute for independent code and economic reviews.
+
+Open http://127.0.0.1:19778/ directly in a browser for the native explorer. It serves the head, committee, supply, mining information and recent blocks without scripts. Refresh to query again. Failure to refresh verified state returns HTTP 503. The explorer accepts no credentials or signing commands.
+
 ## Start and exercise native consensus
 
 Run npm start in a private working directory. The default home is data-local-native-19. OTH_NATIVE_HOME, OTH_SEATS and OTH_PEER_PORT select storage, committee size (4 or 7) and the first peer port (23800). RPC begins ten ports higher. Record the genesis hash, network ID and enrollment commitment separately. A single local administrative secret controls the supervised processes. An outage or compromise of this host can affect them all.
@@ -60,7 +85,7 @@ A second terminal in the same checkout, with the same vault settings, can issue 
 npm run fund -- RECIPIENT_ADDRESS 1
 ```
 
-Ctrl+C requests a clean stop. Keep the entire data directory together for restart. A missing enrollment, changed port configuration or wrong credentials stop startup. Preserve the files and investigate interrupted initialization offline. Never delete a journal or vote reservation to restart a validator. Read the [operator guide](NATIVE-21.md) for separately administered seats. They use explicit enrollment rather than the shared supervisor.
+Ctrl+C requests a clean stop. Keep the entire data directory together for restart. A missing enrollment, changed port configuration or wrong credentials stop startup. Preserve the files and investigate interrupted initialization offline. Never delete a journal or vote reservation to restart a validator. Read the [operator guide](NATIVE-22.md) for separately administered seats. They use explicit enrollment rather than the shared supervisor.
 
 ## Local native RPC
 
@@ -92,7 +117,7 @@ Send JSON-RPC 2.0 over HTTP POST to http://127.0.0.1:23810/rpc with Content-Type
 | oth_submit | [[signedTransaction,...]] | Submit signed operations. Verify the returned certificate and all recipient details. |
 | oth_sync | [] | Recover certified blocks from authenticated peers |
 
-For token pages start with an empty string and a limit from 1 to 100. Continue from next until null. Recheck the tip across pages and restart on a tip change for a consistent snapshot. For WebSocket, recovery and handoff operations see [native operators](NATIVE-21.md).
+For token pages start with an empty string and a limit from 1 to 100. Continue from next until null. Recheck the tip across pages and restart on a tip change for a consistent snapshot. For WebSocket, recovery and handoff operations see [native operators](NATIVE-22.md).
 
 ## Run a separate verified reader
 
@@ -109,6 +134,7 @@ The reader accepts oth_getHead, oth_getAccount, oth_getAccounts, oth_getSupply, 
 | Reader method | Parameters | Result |
 |---|---|---|
 | oth_recentBlocks | [limit] | Newest first, 1 to 50 block headers |
+| oth_reconcileTransfers | [[uppercaseID,...]] | 1–28 distinct IDs, in caller order at one verified tip |
 | oth_getReceiptSummary | [uppercaseID] | Transaction summary and certified block header when retained |
 | oth_getActivity | [address,height] | Sender, direct recipient or batch recipient matches at one height |
 
@@ -117,6 +143,8 @@ An outsideRecentIndex response cannot establish that a transaction failed. Check
 Import NativeReader from sdk/native.ts in a local TypeScript client. Construct it with the trusted genesis hash and port. Call accounts, recentBlocks, receiptSummary, activity, portfolio, tokens or validators. Each response includes a head. Reject a mismatched network, stale tip or invalid signature. The SDK trusts the local Rust process for certificate verification.
 
 The optional Node supervisor is `node tools/native-rpc.mjs GENESIS_HASH 23810,23811 19779`. Set OTH_RUST_SHA256 for a trusted executable first. The supervisor checks the digest and the enrollment response, and the child closes its listener when the parent pipe closes.
+
+The standalone reader and signed gateway also serve GET requests from local programs. The routes are /api/head, /api/validators, /api/supply, /api/mining, /api/blocks, /api/tokens, /api/account/ADDRESS, /api/portfolio/ADDRESS and /api/receipt/ID. Each result includes its verified head. Block and token pages contain up to 25 entries. Use JSON-RPC for cursors. A missing verified source produces HTTP 503. These routes do not unlock a wallet, create sessions or allow browser origins.
 
 ## Submit through an independent Rust gateway
 
@@ -164,13 +192,23 @@ cargo test --release --locked --manifest-path rust/mobile/Cargo.toml --features 
 cargo test --release --locked --manifest-path rust/mobile/gpu/Cargo.toml
 node tools/native-check.mjs
 node tools/gateway-check.mts
+node tools/cluster-check.mts
 node rust/operator-interop.mjs rust/target/release/oth --load
 npm run benchmark:native -- 60
 ```
 
 For Windows use the .exe suffix with the operator test. Native benchmarks use fresh disposable accounts, local listeners and genuine hybrid signatures. One 32-transfer warm-up precedes the requested number of measured blocks. With-signing throughput includes preparation and signing of every individual transfer. Use the additional --serial argument to measure the original serial signer. Pre-signed timing starts at submission. Both stop at receipt. Every active tip and balance is checked separately. These measurements exclude WAN latency and are unsuitable as public capacity estimates.
 
-### Local measurements
+### Short Build 22 measurements
+
+On a single Windows computer with eight libuv workers we measured eight blocks after a warm-up, with 32 separately signed payments per block. The time includes payment preparation, signing and a receipt. For comparison the serial signer used the same workload. These figures describe this setup only. Median pre-signed throughput omits wallet signing.
+
+| Validators | Median end-to-end TPS | Serial signing control TPS | Median pre-signed TPS |
+|---:|---:|---:|---:|
+| 4 | 84.78 | 31.62 | 128.58 |
+| 7 | 78.29 | 30.00 | 113.48 |
+
+### Historical measurements from Builds 20 and 21
 
 One Windows host, Node 24.21, eight libuv workers, release binaries, eight measured blocks per committee. Set UV_THREADPOOL_SIZE to 8 before starting Node and run npm run benchmark:native -- 8. The same machine ran the previous release first, followed by the new parallel signer and the serial control. Each run used 256 individually signed transfers and a separate warm-up. The harness submits directly to a validator. The additional gateway replay and network latency beyond this computer are outside the timed path.
 
@@ -187,4 +225,4 @@ Each median is the lower middle of eight rates. These short local runs primarily
 
 ## Release boundaries
 
-The [TypeScript pipeline](TYPESCRIPT.md) builds the browser, SDK, backend and tooling. The compiler checks the complete tooling set and a smaller strict subset. Generated JavaScript runs on Node.js for the application network, gateway, explorer and compatibility execution. The native and application networks keep separate ledgers. Device projects use platform languages alongside the [Rust wallet](../rust/mobile/README.md). Native transfer approval does not cover every wallet action. Android builds are debug packages, Windows builds lack publisher signing and iOS ships as source. Physical-device qualification, independently operated fault testing and external protocol and wallet audits remain open. Keep public launch disabled.
+The [TypeScript pipeline](TYPESCRIPT.md) builds the browser, SDK, backend and tooling. The tooling project requires strict checking across its complete module list. Generated JavaScript runs on Node.js for the application network, gateway, explorer and compatibility execution. The native and application networks keep separate ledgers. Device projects use platform languages alongside the [Rust wallet](../rust/mobile/README.md). Native transfer approval does not cover every wallet action. Android builds are debug packages, Windows builds lack publisher signing and iOS ships as source. Physical-device qualification, independently operated fault testing and external protocol and wallet audits remain open. Keep public launch disabled.
