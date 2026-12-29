@@ -190,7 +190,7 @@ impl Journal {
             .write(true)
             .open(dir.join("votes.oth"))?;
         file.try_lock().map_err(|_| "Journal already in use")?;
-        let expected = header(seat, &cfg.commitment()?);
+        let expected = header(seat, &cfg.identity_pin(dir, seat)?);
         let mut first = vec![0; expected.len()];
         file.read_exact(&mut first)?;
         if first != expected {
@@ -269,6 +269,11 @@ impl Journal {
             Some(row) => {
                 row["roster"]["commitment"] == cfg.commitment()?
                     && row["roster"]["keys"] == json!(cfg.keys()?)
+                    && row["roster"]["operatorCheckins"].as_bool().unwrap_or(false)
+                        == cfg.operator_checkins
+                    && row["roster"]
+                        .get("retained")
+                        .map_or(cfg.retained.is_empty(), |ids| ids == &json!(cfg.retained))
             }
             None => cfg.successors.is_empty(),
         })
@@ -277,27 +282,36 @@ impl Journal {
         self.permit.as_ref()
     }
 
+    pub fn check_permit(
+        &self,
+        cfg: &Enrollment,
+        signer: &HybridSigningKey,
+        target: &Enrollment,
+    ) -> Result<(Value, Vec<u8>)> {
+        if self.pending.is_some()
+            || self.permit.is_some()
+            || !self.active(cfg)?
+            || signer_key(self.reader()?, self.seat)? != signer.public_key()
+        {
+            return Err("Refusing handoff permit".into());
+        }
+        cfg.check_successor(target)?;
+        let roster = serde_json::to_value(crate::execution::Handoff {
+            commitment: target.commitment()?,
+            keys: target.successors.clone(),
+            operator_checkins: target.operator_checkins,
+            retained: target.retained.clone(),
+        })?;
+        let msg = permit_message(self.seat, self.reader()?, &roster)?;
+        Ok((roster, msg))
+    }
     pub fn authorize(
         &mut self,
         cfg: &Enrollment,
         signer: &HybridSigningKey,
         target: &Enrollment,
     ) -> Result<Value> {
-        if self.pending.is_some()
-            || self.permit.is_some()
-            || !self.active(cfg)?
-            || target.pin != cfg.pin
-            || target.successors.is_empty()
-            || signer_key(self.reader()?, self.seat)? != signer.public_key()
-            || target
-                .transport_keys
-                .iter()
-                .any(|k| cfg.transport_keys.contains(k))
-        {
-            return Err("Refusing handoff permit".into());
-        }
-        let roster = json!({"commitment":target.commitment()?,"keys":target.successors});
-        let msg = permit_message(self.seat, self.reader()?, &roster)?;
+        let (roster, msg) = self.check_permit(cfg, signer, target)?;
         let sig = signer.sign_envelope(&msg)?;
         verify_envelope(&signer.public_key(), &msg, &sig)?;
         self.log.append(&Record::Permit {
@@ -474,6 +488,8 @@ mod tests {
                 transport_keys,
                 hosts: vec![],
                 successors: vec![],
+                operator_checkins: false,
+                retained: vec![],
             };
             let mut nonce = [0u8; 16];
             SysRng.try_fill_bytes(&mut nonce)?;

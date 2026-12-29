@@ -13,7 +13,6 @@ use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     io::{self, Write},
     net::{TcpListener, TcpStream},
     path::Path,
@@ -24,7 +23,11 @@ use std::{
 #[path = "checkpoint.rs"]
 mod checkpoint;
 #[path = "http.rs"]
-mod http;
+pub(crate) mod http;
+#[path = "preflight.rs"]
+mod preflight;
+#[path = "readiness.rs"]
+mod readiness;
 
 fn now() -> Result<u64> {
     Ok(SystemTime::now()
@@ -42,12 +45,14 @@ struct Seat {
     round: Mutex<()>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Info {
     height: u64,
     tip: String,
     held: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permit: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +61,7 @@ enum Call {
     Head,
     Block { height: u64 },
     Reserved,
+    Permit,
     Vote { candidate: Value, eligible: Vec<u8> },
     Commit { block: Value },
     Forward { txs: Vec<Value> },
@@ -110,6 +116,9 @@ impl Seat {
             held: chain
                 .pending()
                 .and_then(|v| v["hash"].as_str().map(String::from)),
+            permit: chain
+                .permit()
+                .and_then(|v| v["commitment"].as_str().map(String::from)),
         })
     }
     fn quorum(&self) -> Result<usize> {
@@ -119,7 +128,16 @@ impl Seat {
         let mut channel = self
             .mesh
             .connect_host(self.cfg.host(id), self.cfg.peer(id), id)?;
-        let info = serde_json::from_value(ask(&mut channel, json!({"op":"head"}))?)?;
+        let info: Info = serde_json::from_value(ask(&mut channel, json!({"op":"head"}))?)?;
+        if !crate::valid_hash(&info.tip)
+            || info.held.as_deref().is_some_and(|h| !crate::valid_hash(h))
+            || info
+                .permit
+                .as_deref()
+                .is_some_and(|h| !crate::valid_hash(h))
+        {
+            return Err("Invalid peer observation".into());
+        }
         Ok(Session { channel, info })
     }
     fn peers(&self) -> Vec<Session> {
@@ -213,14 +231,20 @@ impl Seat {
             }
         }
         let locks = self.locks(candidate)?;
-        self.chain()?
-            .vote(&self.signer, proposer, eligible, &locks, candidate, now()?)
+        let mut journal = self.chain()?;
+        // Retained signing keys cannot be used by an old mesh after handoff.
+        // Hold the journal lock through the activity check and reservation.
+        if !journal.active(&self.cfg)? {
+            return Err("Inactive voting roster".into());
+        }
+        journal.vote(&self.signer, proposer, eligible, &locks, candidate, now()?)
     }
     fn dispatch(&self, peer: u8, call: Call) -> Result<Value> {
         match call {
             Call::Head => Ok(serde_json::to_value(self.info()?)?),
             Call::Block { height } => self.chain()?.block(height),
             Call::Reserved => Ok(self.chain()?.pending().cloned().unwrap_or(Value::Null)),
+            Call::Permit => Ok(self.chain()?.permit().cloned().unwrap_or(Value::Null)),
             Call::Vote {
                 candidate,
                 eligible,
@@ -272,6 +296,30 @@ impl Seat {
             return Err("Invalid batch size".into());
         }
         self.consensus(txs, forward, None)
+    }
+    // If this proposer did not authorize the target, never choose its contents
+    // from a single response. Obtain matching public proposals from a quorum
+    // of the enrolled channels. Each voter still checks its own durable permit.
+    fn relay_target(&self, peers: &mut [Session], pin: &str, threshold: usize) -> Result<Value> {
+        let mut matching = Vec::new();
+        for (id, target) in exchange(peers, &json!({"op":"permit"})) {
+            if peers
+                .iter()
+                .any(|s| s.channel.peer() == id && s.info.permit.as_deref() == Some(pin))
+                && target["commitment"] == pin
+                && serde_json::to_vec(&target)?.len() <= 32 * 1024
+                && serde_json::from_value::<execution::Handoff>(target.clone()).is_ok()
+            {
+                matching.push(target);
+            }
+        }
+        matching
+            .iter()
+            .find(|candidate| {
+                matching.iter().filter(|target| target == candidate).count() >= threshold
+            })
+            .cloned()
+            .ok_or_else(|| "Missing quorum of matching handoff targets".into())
     }
     fn consensus(&self, txs: Vec<Value>, forward: bool, target: Option<String>) -> Result<Value> {
         let recovering = txs.is_empty() && target.is_none();
@@ -337,38 +385,30 @@ impl Seat {
             return Ok(archived);
         }
 
-        let permit = self.chain()?.permit().cloned();
-        let change = match target.as_ref() {
-            Some(pin) if permit.as_ref().is_some_and(|v| v["commitment"] == *pin) => {
-                permit.as_ref()
-            }
-            Some(_) => return Err("Leader has no matching handoff permit".into()),
-            None => None,
+        let own = self.info()?;
+        if own.tip != head.tip {
+            return Err("The parent changed before recovery".into());
+        }
+        let (pending, permit) = {
+            let guard = self.chain()?;
+            (guard.pending().cloned(), guard.permit().cloned())
         };
-        // Group only authenticated reservations on this parent. A proposer
-        // may relay a competing certificate, but must never sign twice.
-        let pending = self.chain()?.pending().cloned();
-        let mut groups = BTreeMap::<String, usize>::new();
-        if let Some(body) = &pending {
-            groups.insert(body["hash"].as_str().ok_or("Missing local lock")?.into(), 1);
-        }
+        let mut support = readiness::Support::default();
+        support.observe(&own);
         for session in &peers {
-            if let Some(hash) = &session.info.held {
-                *groups.entry(hash.clone()).or_default() += 1;
-            }
+            support.observe(&session.info);
         }
-        let unheld = eligible.len() - groups.values().sum::<usize>();
-        let mut groups = groups.into_iter().collect::<Vec<_>>();
-        groups.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        // A proposer can relay a quorum's matching reservations even when
+        // its own reservation or permit forbids contributing a vote.
         let mut selected = None;
-        for (hash, votes) in groups {
-            if votes + unheld < threshold {
+        for (hash, pin, votes) in support.candidates(threshold) {
+            if !recovering && pin != target {
                 continue;
             }
             let mut body = pending.as_ref().filter(|p| p["hash"] == hash).cloned();
             for owner in peers
                 .iter_mut()
-                .filter(|p| p.info.held.as_ref() == Some(&hash))
+                .filter(|p| p.info.held.as_ref() == Some(&hash) && p.info.permit == pin)
             {
                 if body.is_some() {
                     break;
@@ -376,29 +416,40 @@ impl Seat {
                 if let Ok(p) = ask(&mut owner.channel, json!({"op":"reserved"}))
                     && p["hash"] == hash
                     && p["prevHash"] == head.tip
+                    && let Some(time) = p["timestamp"].as_u64()
+                    && crate::journal::require_suite04(&p).is_ok()
+                    // Check the original commitment before considering a
+                    // refresh. Real-time election checks still run at vote.
+                    && self.chain()?.reader()?.check_proposal(self.id, &eligible, &[], p.clone(), time).is_ok()
                 {
                     body = Some(p)
                 }
             }
             let Some(body) = body else { continue };
-            if (!recovering && (body["txs"] != json!(txs) || body.get("handoff") != change))
-                || body.get("handoff") != permit.as_ref()
+            if (!recovering && body["txs"] != json!(txs))
+                || body.get("handoff").and_then(|h| h["commitment"].as_str()) != pin.as_deref()
             {
                 continue;
             }
             let time = body["timestamp"].as_u64().ok_or("Missing held timestamp")?;
+            if time > now()?.saturating_add(30_000) {
+                continue;
+            }
             if time.saturating_add(29_000) < now()?
                 && votes < threshold - self.cfg.transport_keys.len() / 3
             {
                 // An isolated stale lock cannot authorize old timestamps.
                 // Only enough *unlocked* operators may vote for a fresh time.
-                if unheld < threshold {
+                if support.unlocked(&pin) < threshold {
                     continue;
                 }
                 let batch = body["txs"]
                     .as_array()
                     .ok_or("Invalid pending transaction list")?;
-                selected = Some(self.candidate(&head, batch, body.get("handoff"))?);
+                let Ok(fresh) = self.candidate(&head, batch, body.get("handoff")) else {
+                    continue;
+                };
+                selected = Some(fresh);
             } else {
                 selected = Some(body);
             }
@@ -407,8 +458,15 @@ impl Seat {
         let mut body = match selected {
             Some(v) => v,
             None if recovering => return Err("No independently recoverable proposal".into()),
-            None if unheld >= threshold && permit.as_ref() == change => {
-                self.candidate(&head, &txs, change)?
+            None if support.unlocked(&target) >= threshold => {
+                let change = match &target {
+                    None => None,
+                    Some(_) if own.permit == target => {
+                        Some(permit.clone().ok_or("Missing authorized target")?)
+                    }
+                    Some(pin) => Some(self.relay_target(&mut peers, pin, threshold)?),
+                };
+                self.candidate(&head, &txs, change.as_ref())?
             }
             None => return Err("Resolve existing reservations before another batch".into()),
         };
@@ -417,18 +475,14 @@ impl Seat {
         }
         let hash = body["hash"].as_str().ok_or("No commitment")?.to_owned();
         let mut votes = Vec::new();
-        if pending.as_ref().is_none_or(|p| p == &body) {
-            let locks = self.locks(&body)?;
-            votes.push(self.chain()?.vote(
-                &self.signer,
-                self.id,
-                &eligible,
-                &locks,
-                &body,
-                now()?,
-            )?);
+        let locks = self.locks(&body)?;
+        if pending.as_ref().is_none_or(|p| p == &body) && permit.as_ref() == body.get("handoff") {
+            let mut guard = self.chain()?;
+            if !guard.active(&self.cfg)? {
+                return Err("Inactive proposal roster".into());
+            }
+            votes.push(guard.vote(&self.signer, self.id, &eligible, &locks, &body, now()?)?);
         } else {
-            let locks = self.locks(&body)?;
             self.chain()?.reader()?.check_proposal(
                 self.id,
                 &eligible,
@@ -581,6 +635,10 @@ pub fn command(args: &[String]) -> Result<()> {
                 Some(&cfg),
             )?
         }
+        [op, path, old, pin, manifest] if op == "replace" => {
+            let cfg = Enrollment::load(Path::new(old), pin)?;
+            vault::replace(Path::new(path), &cfg, Path::new(manifest))?
+        }
         [op, path, roster, pin] if op == "enroll" => {
             let cfg = Enrollment::load(Path::new(roster), pin)?;
             vault::enroll(Path::new(path), &cfg, &vault::read_password()?)?
@@ -592,7 +650,36 @@ pub fn command(args: &[String]) -> Result<()> {
             let mut log = Journal::open(dir, key.id, &cfg)?;
             checkpoint::export(&mut log, Path::new(output))?
         }
-        [op, path, pin, file, digest] if op == "bootstrap" || op == "authorize" => {
+        [op, path, pin] if op == "checkin" => {
+            let dir = Path::new(path);
+            let cfg = Enrollment::load(dir, pin)?;
+            let identity = vault::open(dir, &cfg, &vault::read_password()?)?;
+            let log = Journal::open(dir, identity.id, &cfg)?;
+            readiness::attendance(&log, &cfg, &identity)?
+        }
+        [op, path, pin, roster, next, challenge, reports]
+            if matches!(op.as_str(), "attest" | "preflight" | "authorize-checked") =>
+        {
+            let dir = Path::new(path);
+            let cfg = Enrollment::load(dir, pin)?;
+            let target = Enrollment::load(Path::new(roster), next)?;
+            let plan = preflight::Plan::new(&cfg, &target, challenge, Path::new(reports))?;
+            if op == "preflight" {
+                plan.verify(None)?
+            } else {
+                let key = vault::open(dir, &cfg, &vault::read_password()?)?;
+                let mut log = Journal::open(dir, key.id, &cfg)?;
+                if op == "attest" {
+                    plan.attest(&key, &log)?
+                } else {
+                    plan.verify(Some((key.id, log.progress()?)))?;
+                    log.authorize(&cfg, &key.signer, &target)?
+                }
+            }
+        }
+        [op, path, pin, file, digest]
+            if matches!(op.as_str(), "bootstrap" | "authorize" | "adopt") =>
+        {
             let dir = Path::new(path);
             let cfg = Enrollment::load(dir, pin)?;
             let key = vault::open(dir, &cfg, &vault::read_password()?)?;
@@ -601,7 +688,11 @@ pub fn command(args: &[String]) -> Result<()> {
                 serde_json::to_value(checkpoint::import(&mut log, &cfg, Path::new(file), digest)?)?
             } else {
                 let target = Enrollment::load(Path::new(file), digest)?;
-                log.authorize(&cfg, &key.signer, &target)?
+                if op == "adopt" {
+                    cfg.adopt(dir, &target, key.id, &log)?
+                } else {
+                    log.authorize(&cfg, &key.signer, &target)?
+                }
             }
         }
         [op, port, pin] if op == "submit" => {

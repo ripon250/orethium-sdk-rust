@@ -195,7 +195,7 @@ fn transfer_payload(
     Ok((tx, message))
 }
 
-fn complete_transfer(mut tx: Value, message: &[u8], signature: &[u8]) -> Result<Value> {
+pub(crate) fn complete_transfer(mut tx: Value, message: &[u8], signature: &[u8]) -> Result<Value> {
     let digest = Sha3_256::new()
         .chain_update(b"OTH/v1/id\0")
         .chain_update(message)

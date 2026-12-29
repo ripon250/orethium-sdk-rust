@@ -30,8 +30,8 @@ const FAST_KEY: usize = 48;
 const FAST_SIG: usize = 35664;
 const MAX_SIG_B64: usize = (1 + ML_SIG + FAST_SIG).div_ceil(3) * 4;
 
-// A committee is homogeneous and fixed at genesis. The signed vote bytes
-// always include the validator index and candidate block hash.
+// Bonded seats stay fixed. The operator for each seat can change only by
+// certificate. Signed vote bytes include the seat and candidate block hash.
 struct ValidatorKey {
     ml: PublicKey,
     slh: Option<SecondKey>,
@@ -1081,6 +1081,7 @@ impl ControlBook {
     }
 }
 
+type CheckedEnrollment = (Status, String, Vec<ValidatorKey>, Vec<String>);
 impl Client {
     /// Bind the reported network and roster to a trusted genesis. Use verify
     /// to check all non-genesis certificates and transaction signatures.
@@ -1098,10 +1099,7 @@ impl Client {
         self.account(address)
     }
 
-    fn enrollment(
-        &self,
-        trusted_genesis: Option<&str>,
-    ) -> Result<(Status, String, Vec<ValidatorKey>)> {
+    fn enrollment(&self, trusted_genesis: Option<&str>) -> Result<CheckedEnrollment> {
         if trusted_genesis.is_some_and(|s| !valid_hash(s)) {
             return Err("Expected a lowercase 64-digit hexadecimal genesis hash".into());
         }
@@ -1196,14 +1194,15 @@ impl Client {
         {
             return Err("Genesis commitment or trusted pin mismatch".into());
         }
-        Ok((status, first.hash, keys))
+        Ok((status, first.hash, keys, committee.keys))
     }
 
     /// Check certificate and transaction signatures from genesis through the
     /// tip recorded at the start. With no independent genesis pin this checks
     /// consistency only, because the node supplies both keys and blocks.
     pub fn verify(&self, trusted_genesis: Option<&str>) -> Result<Verification> {
-        let (status, genesis, mut keys) = self.enrollment(trusted_genesis)?;
+        let (status, genesis, mut keys, original) = self.enrollment(trusted_genesis)?;
+        let mut history = None;
         let network = status.network;
         let mut result = Verification {
             genesis: genesis.clone(),
@@ -1262,7 +1261,16 @@ impl Client {
                 {
                     return Err("Invalid operator handoff".into());
                 }
-                validate_committee(&h.keys)?;
+                if history.is_none() {
+                    history = Some(crate::execution::OperatorHistory::new(
+                        &original,
+                        &status.treasury,
+                    )?);
+                }
+                history
+                    .as_mut()
+                    .ok_or("Missing committee")?
+                    .rotate(h, &status.treasury)?;
                 keys = validator_keys(&h.keys)?;
             }
             previous_timestamp = block.timestamp;

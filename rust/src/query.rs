@@ -2,6 +2,7 @@
 //! Caller-supplied pagination never causes a whole-chain scan.
 use super::Seat;
 use crate::{Result, valid_address};
+use data_encoding::BASE64;
 use serde_json::{Value, json};
 
 fn transaction_id(id: &str) -> bool {
@@ -113,6 +114,54 @@ pub(super) fn extra(node: &Seat, method: &str, params: &[Value]) -> Result<Value
             let reader = chain.reader()?;
             Ok(json!({"head":head,"account":reader.account(addr)?,
               "tokens":list_tokens(reader.state(),Some(addr),cursor,limit(n)?)?}))
+        }
+        ("oth_getStake", [] | [_]) => {
+            let state = chain.reader()?.state();
+            let economy = &state["economy"];
+            let latest = state["operators"]
+                .as_array()
+                .and_then(|epochs| epochs.last());
+            let keys = latest.map_or(&state["validatorKeys"], |row| &row["roster"]["keys"]);
+            let delegator = match params.first() {
+                Some(Value::String(address)) if valid_address(address) => {
+                    Some(&state["accounts"][address])
+                }
+                Some(_) => return Err("Invalid staking address".into()),
+                None => None,
+            };
+            let mut seats = Vec::new();
+            for (i, record) in economy["validators"]
+                .as_array()
+                .ok_or("Missing seat balances")?
+                .iter()
+                .enumerate()
+            {
+                let bytes =
+                    BASE64.decode(keys[i].as_str().ok_or("Missing operator")?.as_bytes())?;
+                let signer = crate::transfer::address_from_bytes(&bytes)?;
+                let active = record["active"]
+                    .as_u64()
+                    .ok_or("Missing active delegation")?;
+                let bond = record["selfStake"].as_u64().ok_or("Missing bond")?;
+                let delegated = record["delegated"].as_u64().ok_or("Missing delegation")?;
+                let mut row = json!({"id":record["id"], "bondOwner":record["address"], "operator":signer,
+                    "selfStake":bond, "delegated":delegated, "active":active,
+                    "queued":delegated.checked_sub(active).ok_or("Invalid active delegation")?,
+                    "proposerWeight":bond.checked_add(active).ok_or("Stake overflow")?,
+                    "slashed":record["slashed"], "ownerRewards":record["rewards"]});
+                if let Some(account) = delegator {
+                    let d = &account["delegations"][(i + 1).to_string()];
+                    row["position"] = json!({"delegated":d["amount"].as_u64().unwrap_or(0),
+                        "active":d["active"].as_u64().unwrap_or(0)});
+                }
+                seats.push(row);
+            }
+            Ok(json!({"head":head,"seats":seats, "quorum":node.quorum()?,
+                "epoch":economy["epoch"], "epochLength":economy["epochLength"],
+                "epochReward":economy["epochReward"], "reserve":economy["reserve"],
+                "participation":economy["participation"],
+                "operatorCheckins":latest.is_some_and(|row| row["roster"]["operatorCheckins"] == true),
+                "delegatorRewards":delegator.map(|account| account["rewards"].as_u64().unwrap_or(0))}))
         }
         ("oth_getValidators", []) => {
             let state = chain.reader()?.state();

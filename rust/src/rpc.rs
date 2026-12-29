@@ -6,6 +6,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Read, Write};
 
+#[cfg(feature = "node")]
+#[path = "reader.rs"]
+mod gateway;
+#[cfg(feature = "node")]
+pub use gateway::reader;
+
 const REQUEST_LIMIT: u64 = 2048;
 
 #[derive(Deserialize)]

@@ -312,6 +312,107 @@ fn network(treasury: &str, keys: &[String]) -> Result<String> {
 pub(crate) struct Handoff {
     pub keys: Vec<String>,
     pub commitment: String,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        rename = "operatorCheckins",
+        deserialize_with = "operator_checkins"
+    )]
+    pub operator_checkins: bool,
+    // Absence preserves the full-rotation wire format. An empty, explicit
+    // list could otherwise change the JSON without changing the block hash.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "retained_ids"
+    )]
+    pub retained: Vec<u8>,
+}
+
+pub(crate) fn operator_checkins<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<bool, D::Error> {
+    if !bool::deserialize(d)? {
+        return Err(serde::de::Error::custom("Unexpected attendance policy"));
+    }
+    Ok(true)
+}
+
+pub(crate) fn retained_ids<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<u8>, D::Error> {
+    let ids = Vec::<u8>::deserialize(d)?;
+    if ids.is_empty() || ids.len() > 6 || ids[0] == 0 || ids.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(serde::de::Error::custom("Invalid retained seat list"));
+    }
+    Ok(ids)
+}
+
+/// Share the exact same signing-key history rules between execution and the
+/// certificate-only reader. A retained key is never removed and re-added.
+pub(crate) struct OperatorHistory {
+    ml: BTreeSet<Vec<u8>>,
+    slh: BTreeSet<Vec<u8>>,
+    commitments: BTreeSet<String>,
+    previous: Vec<String>,
+    operator_checkins: bool,
+}
+impl OperatorHistory {
+    pub fn new(keys: &[String], treasury: &str) -> Result<Self> {
+        let mut history = Self {
+            ml: BTreeSet::new(),
+            slh: BTreeSet::new(),
+            commitments: BTreeSet::new(),
+            previous: vec![],
+            operator_checkins: false,
+        };
+        history.include(keys, &[], treasury)?;
+        Ok(history)
+    }
+    fn include(&mut self, keys: &[String], retained: &[u8], treasury: &str) -> Result<()> {
+        validate_committee(keys)?;
+        for (i, k) in keys.iter().enumerate() {
+            let same = self.previous.get(i) == Some(k);
+            check(
+                retained.contains(&((i + 1) as u8)) == same,
+                "Retained seat must keep exactly its prior hybrid key",
+            )?;
+            if same {
+                continue;
+            }
+            let bytes = BASE64.decode(k.as_bytes())?;
+            check(
+                address_from_bytes(&bytes)? != treasury,
+                "Treasury cannot operate an active seat",
+            )?;
+            check(
+                self.ml.insert(bytes[1..1953].to_vec()) && self.slh.insert(bytes[1953..].to_vec()),
+                "Operator key component reused across epochs",
+            )?;
+        }
+        self.previous = keys.to_vec();
+        Ok(())
+    }
+    pub fn rotate(&mut self, next: &Handoff, treasury: &str) -> Result<()> {
+        let n = self.previous.len();
+        check(
+            self.commitments.len() < 64
+                && valid_hash(&next.commitment)
+                && self.commitments.insert(next.commitment.clone())
+                && next.keys.len() == n
+                && (next.operator_checkins
+                    || (!self.operator_checkins && next.retained.is_empty()))
+                && next.retained.len() < n
+                && next
+                    .retained
+                    .iter()
+                    .all(|&id| id > 0 && usize::from(id) <= n)
+                && next.retained.windows(2).all(|w| w[0] < w[1]),
+            "Invalid or redundant operator rotation",
+        )?;
+        self.operator_checkins = next.operator_checkins;
+        self.include(&next.keys, &next.retained, treasury)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -337,34 +438,14 @@ impl State {
             self.operators.len() <= 64,
             "Operator history exceeds Devnet limit",
         )?;
-        let mut ml = std::collections::BTreeSet::new();
-        let mut slh = std::collections::BTreeSet::new();
+        let mut history = OperatorHistory::new(&self.validator_keys, &self.treasury)?;
         let mut first = 0;
-        let mut include = |keys: &[String]| -> Result<()> {
-            validate_committee(keys)?;
-            for k in keys {
-                let bytes = BASE64.decode(k.as_bytes())?;
-                check(
-                    address_from_bytes(&bytes)? != self.treasury,
-                    "Treasury cannot operate an active seat",
-                )?;
-                check(
-                    ml.insert(bytes[1..1953].to_vec()) && slh.insert(bytes[1953..].to_vec()),
-                    "Operator key component reused across epochs",
-                )?;
-            }
-            Ok(())
-        };
-        include(&self.validator_keys)?;
         for epoch in &self.operators {
             check(
-                epoch.height > first
-                    && epoch.height <= self.height
-                    && epoch.roster.keys.len() == self.validator_keys.len()
-                    && crate::valid_hash(&epoch.roster.commitment),
+                epoch.height > first && epoch.height <= self.height,
                 "Invalid operator checkpoint",
             )?;
-            include(&epoch.roster.keys)?;
+            history.rotate(&epoch.roster, &self.treasury)?;
             first = epoch.height;
         }
         Ok(())
@@ -783,8 +864,26 @@ impl State {
     }
 
     fn participate(&mut self, tx: &Value, a: &Value) -> Result<()> {
+        let n = seat(a, self.economy.validators.len())?;
+        // Historical v1 certificates checked the genesis bond owner. After an
+        // explicit operator-policy transition, attendance follows the *active*
+        // key at this height. Reward ownership and slashing liability stay put.
+        let current = self
+            .operators
+            .last()
+            .is_some_and(|epoch| epoch.roster.operator_checkins);
+        let (key, policy) = if current {
+            (&self.signing_keys(self.height)[n], "checkin-v2")
+        } else {
+            (&self.validator_keys[n], "checkin-v1")
+        };
+        check(
+            *key == tx["publicKey"]
+                && address_from_bytes(&BASE64.decode(key.as_bytes())?)? == tx["from"]
+                && a["policy"] == policy,
+            "Attendance signer does not match active seat",
+        )?;
         let e = &mut self.economy;
-        let n = seat(a, e.validators.len())?;
         let id = (n + 1) as u8;
         let p = e.participation.get_or_insert_with(|| Participation {
             start: None,
@@ -793,11 +892,8 @@ impl State {
         });
         check(
             !self.height.is_multiple_of(EPOCH)
-                && self.validator_keys[n] == tx["publicKey"]
-                && e.validators[n].address == tx["from"]
                 && a["anchor"] == p.anchor
                 && a["epoch"] == e.epoch
-                && a["policy"] == "checkin-v1"
                 && !p.members.contains(&id),
             "Invalid validator check-in",
         )?;
@@ -1588,6 +1684,75 @@ mod operator_history_tests {
     use crate::HybridSigningKey;
 
     #[test]
+    fn partial_rotation_requires_exact_continuity_and_never_recycles_keys() -> Result<()> {
+        let treasury = HybridSigningKey::generate()?.address()?;
+        for n in [4, 7] {
+            let original = (0..n)
+                .map(|_| Ok(BASE64.encode(&HybridSigningKey::generate()?.public_key())))
+                .collect::<Result<Vec<_>>>()?;
+            let genesis = genesis(&treasury, &original)?;
+            let mut change = Handoff {
+                keys: original.clone(),
+                commitment: "a".repeat(64),
+                operator_checkins: true,
+                retained: (2..=n).collect(),
+            };
+            let apply = |v: &Handoff| apply_candidate(&genesis, &[], 1, 1, Some(v));
+            assert!(
+                apply(&change).is_err(),
+                "an unchanged roster is not a rotation"
+            );
+            change.keys[0] = BASE64.encode(&HybridSigningKey::generate()?.public_key());
+            let after = apply(&change)?;
+            let next = State::read(&after)?;
+            assert_eq!(next.signing_keys(1), original);
+            assert_eq!(next.signing_keys(2), change.keys);
+            // The normal per-block leader score advances in both cases.
+            let baseline = apply_block(&genesis, &[], 1, 1)?;
+            assert_eq!(after["economy"], baseline["economy"]);
+            for bad in [
+                vec![],
+                vec![1],
+                vec![2, 2],
+                vec![0, 2, 3],
+                vec![2, 3, n + 1],
+            ] {
+                let mut mismatch = change.clone();
+                mismatch.retained = bad;
+                assert!(apply(&mismatch).is_err());
+            }
+            let mut swapped = change.clone();
+            swapped.keys.swap(1, 2);
+            swapped.retained.drain(0..2);
+            assert!(
+                apply(&swapped).is_err(),
+                "moving retained keys to other seats"
+            );
+            change.commitment = "b".repeat(64);
+            change.keys[0] = original[0].clone();
+            assert!(
+                apply_candidate(&after, &[], 2, 2, Some(&change)).is_err(),
+                "retired key reactivation"
+            );
+            let mut malformed = json!(change);
+            malformed["retained"] = json!([]);
+            assert!(serde_json::from_value::<Handoff>(malformed).is_err());
+            let mut downgrade = Handoff {
+                keys: (0..n)
+                    .map(|_| Ok(BASE64.encode(&HybridSigningKey::generate()?.public_key())))
+                    .collect::<Result<Vec<_>>>()?,
+                commitment: "d".repeat(64),
+                retained: vec![],
+                operator_checkins: false,
+            };
+            assert!(apply_candidate(&after, &[], 2, 2, Some(&downgrade)).is_err());
+            downgrade.operator_checkins = true;
+            assert!(apply_candidate(&after, &[], 2, 2, Some(&downgrade)).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn handoff_preserves_bonds_and_indexes_signing_keys_by_evidence_height() -> Result<()> {
         let account = HybridSigningKey::generate()?;
         let fresh = || {
@@ -1601,8 +1766,14 @@ mod operator_history_tests {
         let mut handoff = Handoff {
             keys: keys.clone(),
             commitment: "c".repeat(64),
+            operator_checkins: false,
+            retained: vec![],
         };
         let next = apply_candidate(&genesis, &[], 1, 1, Some(&handoff))?;
+        assert_eq!(
+            next["operators"][0]["roster"],
+            json!({"commitment":handoff.commitment,"keys":keys})
+        );
         let state = State::read(&next)?;
         assert_eq!(state.signing_keys(1), original);
         assert_eq!(state.signing_keys(2), keys);

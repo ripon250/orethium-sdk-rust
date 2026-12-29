@@ -159,6 +159,7 @@ fn query(node: &Seat, r: &Request) -> Result<Value> {
                 "commitment":latest.map_or_else(|| node.cfg.commitment(), |row|Ok(row["roster"]["commitment"].as_str().ok_or("Missing roster pin")?.to_owned()))?
             }))
         }
+        ("oth_getPeerHealth", []) => node.peer_health(),
         ("oth_recover", []) => node.consensus(vec![], true, None),
         ("oth_sync", []) => Ok(json!({"head":node.sync()?})),
         ("oth_submit", [Value::Array(txs)]) => node.propose(txs.to_vec(), true),
@@ -190,13 +191,13 @@ fn query(node: &Seat, r: &Request) -> Result<Value> {
     }
 }
 
-struct Header {
-    start: usize,
-    size: usize,
-    path: String,
-    websocket: Option<String>,
+pub(crate) struct Header {
+    pub(crate) start: usize,
+    pub(crate) size: usize,
+    pub(crate) path: String,
+    pub(crate) websocket: Option<String>,
 }
-fn parse(input: &[u8], port: u16) -> Result<Option<Header>> {
+pub(crate) fn parse(input: &[u8], port: u16) -> Result<Option<Header>> {
     let mut fields = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut fields);
     let httparse::Status::Complete(offset) = req.parse(input).map_err(|_| "Malformed request")?
@@ -229,7 +230,9 @@ fn parse(input: &[u8], port: u16) -> Result<Option<Header>> {
             | "proxy-authorization"
             | "forwarded"
             | "x-forwarded-for"
-            | "sec-fetch-site" => return Err("Local clients only".into()),
+            | "sec-fetch-site" => {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+            }
             "upgrade" => upgrade = value.eq_ignore_ascii_case("websocket"),
             "connection" => connection = value.eq_ignore_ascii_case("upgrade"),
             "sec-websocket-version" => version = value == "13",
@@ -244,7 +247,9 @@ fn parse(input: &[u8], port: u16) -> Result<Option<Header>> {
             "content-type" => {
                 json = matches!(
                     value.to_ascii_lowercase().as_str(),
-                    "application/json" | "application/json; charset=utf-8"
+                    "application/json"
+                        | "application/json; charset=utf-8"
+                        | "application/json;charset=utf-8"
                 )
             }
             "content-length" => {
@@ -257,7 +262,7 @@ fn parse(input: &[u8], port: u16) -> Result<Option<Header>> {
         }
     }
     if !host {
-        return Err("Host mismatch".into());
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
     }
     if path != "/ws"
         && (seen.contains("upgrade")
@@ -278,6 +283,12 @@ fn parse(input: &[u8], port: u16) -> Result<Option<Header>> {
                 && !seen.contains("sec-websocket-protocol") => {}
         Some("POST")
             if path == "/rpc" && json && size.is_some_and(|s| (1..=MAX_BODY).contains(&s)) => {}
+        Some("POST") if path == "/rpc" && !json => {
+            return Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into());
+        }
+        Some("POST") if path == "/rpc" => {
+            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge).into());
+        }
         Some("GET") if path.starts_with("/api/") && size.unwrap_or(0) == 0 => {}
         _ => return Err("Unsupported route or framing".into()),
     }
@@ -314,7 +325,7 @@ fn receive(stream: &mut TcpStream, node: &Seat) -> Result<(u16, Value)> {
     }
     if let Some(key) = websocket {
         // The head feed is read-only. There is no RPC or signing path on this socket.
-        let _ = stream_heads(stream, node, &key);
+        let _ = stream_heads(stream, &key, || node.chain()?.progress());
         return Ok((101, Value::Null));
     }
     if size == 0 {
@@ -348,7 +359,11 @@ fn receive(stream: &mut TcpStream, node: &Seat) -> Result<(u16, Value)> {
     Ok((200, reply))
 }
 
-fn stream_heads(stream: &mut TcpStream, node: &Seat, key: &str) -> Result<()> {
+pub(crate) fn stream_heads(
+    stream: &mut TcpStream,
+    key: &str,
+    mut current: impl FnMut() -> Result<crate::validator::Progress>,
+) -> Result<()> {
     use std::sync::OnceLock;
     use tungstenite::{
         Message, WebSocket,
@@ -382,7 +397,7 @@ fn stream_heads(stream: &mut TcpStream, node: &Seat, key: &str) -> Result<()> {
     let mut ping = Instant::now();
     let mut pong = Instant::now();
     loop {
-        let head = node.chain()?.progress()?;
+        let head = current()?;
         if reported != Some(head.height) {
             reported = Some(head.height);
             let notice = json!({"jsonrpc":"2.0","method":"oth_head","params":{"head":head}});
@@ -418,6 +433,9 @@ fn stream_heads(stream: &mut TcpStream, node: &Seat, key: &str) -> Result<()> {
 fn serve(mut socket: TcpStream, node: &Seat) -> Result<()> {
     let (status, value) = receive(&mut socket, node)
         .unwrap_or_else(|_| (400, json!({"error":"Invalid loopback request"})));
+    respond(&mut socket, status, value)
+}
+pub(crate) fn respond(socket: &mut TcpStream, status: u16, value: Value) -> Result<()> {
     if status == 101 {
         return Ok(());
     }
@@ -425,12 +443,16 @@ fn serve(mut socket: TcpStream, node: &Seat) -> Result<()> {
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let reason = match status {
         200 => "OK",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        503 => "Service Unavailable",
         _ => "Bad Request",
     };
     write!(
         socket,
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n",
         bytes.len()
     )?;
     socket.write_all(&bytes)?;

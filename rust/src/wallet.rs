@@ -5,12 +5,13 @@ use crate::{
     CHAIN_ID, HybridSigningKey, Result, SUPPLY, authenticated_signer, format_oth,
     next_transaction_sequence, transfer::valid_memo, valid_address, valid_hash,
 };
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
 use ml_dsa::{MlDsa65, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha3::{Digest, Sha3_256};
 use slh_dsa::Sha2_192f;
+use std::{collections::BTreeSet, fmt::Write};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const SEED_BYTES: usize = 104;
@@ -120,6 +121,308 @@ impl TransferReview {
             return Err("Signature mismatch".into());
         }
         Ok(signed)
+    }
+}
+
+/// Typed offline requests accepted by the native encrypted wallet. Deserialize
+/// directly from bounded JSON bytes so duplicates cannot be silently overwritten.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceOrder {
+    format: String,
+    chain_id: String,
+    from: String,
+    nonce: u64,
+    action: DeviceAction,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Destination {
+    to: String,
+    amount: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum DeviceAction {
+    Transfer {
+        network: String,
+        to: String,
+        amount: u64,
+        #[serde(default)]
+        memo: String,
+    },
+    MultiTransfer {
+        network: String,
+        payments: Vec<Destination>,
+        #[serde(default)]
+        memo: String,
+    },
+    Stake {
+        network: String,
+        validator: u8,
+        amount: u64,
+    },
+    Unstake {
+        network: String,
+        validator: u8,
+        amount: u64,
+    },
+    ClaimRewards {
+        network: String,
+    },
+    SendToken {
+        network: String,
+        symbol: String,
+        to: String,
+        amount: u64,
+    },
+    RevokeToken {
+        network: String,
+        symbol: String,
+        spender: String,
+        expected: u64,
+    },
+    UnlockToken {
+        network: String,
+        symbol: String,
+        id: String,
+    },
+    TransferNft {
+        network: String,
+        id: String,
+        to: String,
+    },
+    CancelPayment {
+        network: String,
+        id: String,
+    },
+    CancelRotation {
+        network: String,
+    },
+    CancelRecovery {
+        network: String,
+    },
+}
+
+fn issued_symbol(symbol: &str) -> bool {
+    symbol != "OTH"
+        && (2..=12).contains(&symbol.len())
+        && symbol.as_bytes()[0].is_ascii_uppercase()
+        && symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn transaction_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
+impl DeviceOrder {
+    /// An offline review is a statement of intent. It cannot attest to the
+    /// network ID, balances, validator identities, asset metadata or nonce.
+    pub fn review(&self, vault_address: &str) -> Result<String> {
+        if self.format != "OTH-REQUEST-1"
+            || self.chain_id != CHAIN_ID
+            || self.from != vault_address
+            || !valid_address(&self.from)
+        {
+            return Err("Invalid offline order or account".into());
+        }
+        next_transaction_sequence(self.nonce.checked_sub(1).ok_or("Missing next nonce")?)?;
+        let recipient = |to: &str| valid_address(to) && self.from != to;
+        let units = |amount: u64| (1..=SUPPLY).contains(&amount);
+        let (network, details) = match &self.action {
+            DeviceAction::Transfer {
+                network,
+                to,
+                amount,
+                memo,
+            } => {
+                if !recipient(to) || !units(*amount) || !valid_memo(memo) {
+                    return Err("Invalid OTH transfer".into());
+                }
+                (
+                    network,
+                    format!(
+                        "{} OTH\n\nRECIPIENT\n{to}\n\nPUBLIC MEMO  {}",
+                        format_oth(*amount),
+                        serde_json::to_string(memo)?
+                    ),
+                )
+            }
+            DeviceAction::MultiTransfer {
+                network,
+                payments,
+                memo,
+            } => {
+                if !(1..=64).contains(&payments.len()) || !valid_memo(memo) {
+                    return Err("Invalid offline batch".into());
+                }
+                let mut seen = BTreeSet::new();
+                let mut total = 0;
+                let mut rows = String::new();
+                for (index, row) in payments.iter().enumerate() {
+                    if !recipient(&row.to)
+                        || !seen.insert(&row.to)
+                        || !units(row.amount)
+                        || row.amount > SUPPLY - total
+                    {
+                        return Err("Invalid offline payment row".into());
+                    }
+                    total += row.amount;
+                    writeln!(
+                        rows,
+                        "\n{:02}   {} OTH\n{}",
+                        index + 1,
+                        format_oth(row.amount),
+                        row.to
+                    )?;
+                }
+                (
+                    network,
+                    format!(
+                        "{} OTH TOTAL\n{} RECIPIENTS\n{rows}\nPUBLIC MEMO  {}",
+                        format_oth(total),
+                        payments.len(),
+                        serde_json::to_string(memo)?
+                    ),
+                )
+            }
+            DeviceAction::Stake {
+                network,
+                validator,
+                amount,
+            }
+            | DeviceAction::Unstake {
+                network,
+                validator,
+                amount,
+            } => {
+                if !(1..=7).contains(validator) || !units(*amount) {
+                    return Err("Invalid delegation".into());
+                }
+                let label = if matches!(self.action, DeviceAction::Stake { .. }) {
+                    "STAKE · BOND TO VALIDATOR"
+                } else {
+                    "UNSTAKE · RETURN TO YOUR BALANCE"
+                };
+                (
+                    network,
+                    format!(
+                        "{label}\n{} OTH\nVALIDATOR  V{validator:02}",
+                        format_oth(*amount)
+                    ),
+                )
+            }
+            DeviceAction::ClaimRewards { network } => (
+                network,
+                "CLAIM ALL AVAILABLE STAKING REWARDS\nCREDIT TO YOUR OWN BALANCE".to_owned(),
+            ),
+            DeviceAction::SendToken {
+                network,
+                symbol,
+                to,
+                amount,
+            } => {
+                if !recipient(to) || !units(*amount) || !issued_symbol(symbol) {
+                    return Err("Invalid issued-token payment".into());
+                }
+                (
+                    network,
+                    format!(
+                        "SEND ISSUED TOKEN  {symbol}\n{amount} ATOMIC UNITS\nVERIFY TOKEN AND DECIMALS ON YOUR NODE\n\nRECIPIENT\n{to}"
+                    ),
+                )
+            }
+            DeviceAction::RevokeToken {
+                network,
+                symbol,
+                spender,
+                expected,
+            } => {
+                if !recipient(spender)
+                    || !issued_symbol(symbol)
+                    || !(1..9_007_199_254_740_991).contains(expected)
+                {
+                    return Err("Invalid token allowance revocation".into());
+                }
+                (
+                    network,
+                    format!(
+                        "REVOKE TOKEN ALLOWANCE  {symbol}\nREVISION  {expected}\n\nSPENDER\n{spender}"
+                    ),
+                )
+            }
+            DeviceAction::UnlockToken {
+                network,
+                symbol,
+                id,
+            } => {
+                if !issued_symbol(symbol) || !transaction_id(id) {
+                    return Err("Invalid token lock".into());
+                }
+                (
+                    network,
+                    format!("RELEASE MATURED {symbol} TO YOUR BALANCE\n\nLOCK TRANSACTION\n{id}"),
+                )
+            }
+            DeviceAction::TransferNft { network, id, to } => {
+                if !recipient(to) || !transaction_id(id) {
+                    return Err("Invalid collectible payment".into());
+                }
+                (
+                    network,
+                    format!("TRANSFER NFT OWNERSHIP\n\nISSUE TRANSACTION\n{id}\n\nRECIPIENT\n{to}"),
+                )
+            }
+            DeviceAction::CancelPayment { network, id } => {
+                if !transaction_id(id) {
+                    return Err("Invalid payment request".into());
+                }
+                (
+                    network,
+                    format!("CANCEL YOUR PENDING MULTISIG PAYMENT\n\nREQUEST TRANSACTION\n{id}"),
+                )
+            }
+            DeviceAction::CancelRotation { network } => (
+                network,
+                "CANCEL PENDING KEY ROTATION\nKEEP CURRENT ACCOUNT CONTROLLER".to_owned(),
+            ),
+            DeviceAction::CancelRecovery { network } => (
+                network,
+                "CANCEL PENDING ACCOUNT RECOVERY\nKEEP CURRENT ACCOUNT CONTROLLER".to_owned(),
+            ),
+        };
+        if !valid_hash(network) {
+            return Err("Invalid network ID".into());
+        }
+        Ok(format!(
+            "{details}\n\nFROM\n{}\n\nNETWORK\n{network}\n\nNEXT NONCE  {}\n\nOFFLINE DEVNET · VERIFY EVERY FIELD AND FUNDS ON YOUR NODE.",
+            self.from, self.nonce
+        ))
+    }
+
+    /// Sign only a previously displayed, validated action with the matching
+    /// Suite 04 vault. The host must bind consent to the original request bytes.
+    pub fn approve(&self, key: &HybridSigningKey, reviewed: &str) -> Result<Value> {
+        if self.review(&key.address()?)? != reviewed {
+            return Err("Offline review mismatch".into());
+        }
+        let tx = json!({"chainId": CHAIN_ID, "from": self.from, "nonce": self.nonce,
+            "publicKey": BASE64.encode(&key.public_key()), "action": self.action});
+        let mut message = b"OTH/v1/transaction\0".to_vec();
+        message.extend(crate::verify::canonical(&tx)?);
+        let signed = key.sign_envelope(&message)?;
+        let tx = crate::transfer::complete_transfer(tx, &message, &signed)?;
+        if authenticated_signer(&tx)? != self.from {
+            return Err("Signature mismatch".into());
+        }
+        Ok(tx)
     }
 }
 
@@ -238,5 +541,46 @@ mod tests {
         }
         let out = request(&*raw, br#"{"op":"address"}"#).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["suite"], 4);
+    }
+
+    #[test]
+    fn device_batch_maximum_requires_the_exact_account_and_review() {
+        let key = HybridSigningKey::generate().unwrap();
+        let from = key.address().unwrap();
+        let rows: Vec<Value> = (0u8..65)
+            .map(|index| {
+                let to = crate::transfer::address_from_bytes(&[index]).unwrap();
+                json!({"to": to, "amount": 1})
+            })
+            .collect();
+        let order = |n| {
+            serde_json::from_value::<DeviceOrder>(json!({
+                "format": "OTH-REQUEST-1", "chainId": CHAIN_ID, "from": from,
+                "nonce": 1, "action": {"type": "multiTransfer", "payments": &rows[..n],
+                    "network": "b".repeat(64), "memo": "Payroll"}
+            }))
+            .unwrap()
+        };
+        assert!(order(65).review(&from).is_err());
+        let batch = order(64);
+        let text = batch.review(&from).unwrap();
+        assert!(text.starts_with("0.000064 OTH TOTAL\n64 RECIPIENTS"));
+        for row in rows.iter().take(64) {
+            assert!(text.contains(row["to"].as_str().unwrap()));
+        }
+        assert!(
+            batch
+                .approve(&HybridSigningKey::generate().unwrap(), &text)
+                .is_err()
+        );
+        assert!(
+            batch
+                .approve(&key, &order(63).review(&from).unwrap())
+                .is_err()
+        );
+        let tx = batch.approve(&key, &text).unwrap();
+        assert_eq!(tx["action"]["payments"].as_array().unwrap().len(), 64);
+        assert_eq!(authenticated_signer(&tx).unwrap(), from);
+        assert!(serde_json::to_vec(&tx).unwrap().len() < MAX_REPLY);
     }
 }

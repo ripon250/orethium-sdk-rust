@@ -17,11 +17,17 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth node register DIRECTORY ID PRIVATE_IPV4       Create an independent operator
   oth node assemble DIR BASE TREASURY MANIFEST      Build a pinned enrollment
   oth node successor DIR BASE OLD_DIR PIN MANIFEST  Prepare a replacement roster
+  oth node replace DIR OLD_DIR PIN MANIFEST         Replace selected seats, retain the rest
   oth node enroll DIR ROSTER_DIR PIN                Install pinned public configuration
   oth node authorize DIR PIN NEW_ROSTER_DIR NEW_PIN  Permit handoff at the current head
+  oth node attest DIR PIN NEW_ROSTER_DIR NEW_PIN CHALLENGE REPORTS_DIR  Sign readiness only
+  oth node preflight ROSTER PIN NEW_ROSTER_DIR NEW_PIN CHALLENGE REPORTS_DIR  Verify readiness
+  oth node authorize-checked DIR PIN NEW_ROSTER_DIR NEW_PIN CHALLENGE REPORTS_DIR  Require matching quorum
+  oth node adopt DIR PIN NEW_ROSTER_DIR NEW_PIN     Activate a certified retained seat in place
+  oth node checkin DIR PIN                          Sign this seat's current attendance only
   oth node snapshot DIR PIN FILE                    Export a public certified snapshot
   oth node bootstrap DIR PIN FILE SHA3_DIGEST       Verify and import a pinned archive
-  Node keys require a private passphrase via standard input. See docs/NATIVE-18.md.
+  Node keys require a private passphrase via standard input. See docs/NATIVE-19.md.
   oth status [GENESIS_HASH]     Read chain status and committee size
   oth account ADDRESS [GENESIS_HASH]  Check an account without printing details
   oth account --show ADDRESS [GENESIS_HASH]  Show holdings on a private terminal
@@ -29,6 +35,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth validate GENESIS_HASH [--watch]   Replay finalized native blocks, optionally follow the tip
   oth replica GENESIS_HASH      Validate proposals and certificates over stdio
   oth rpc GENESIS_HASH PORTS    Read pinned state via JSON-RPC over stdio
+  oth reader GENESIS_PIN SOURCE_PORTS LISTEN_PORT  Serve verified read-only data over loopback
   oth mine PAIR_FILE GENESIS_HASH THREADS   Run local CPU mining until stopped
   oth proof JOB_FILE THREADS   Solve one offline work ticket or pool job
   oth gpu-job PAIR_FILE GENESIS_HASH   Fetch a ticket from your paired wallet
@@ -90,6 +97,8 @@ fn run() -> Result<()> {
         ("node", args) => orethium_local::node::command(args)?,
         ("replica", [pin]) => orethium_local::validator::serve(pin)?,
         ("rpc", [pin, ports]) => orethium_local::rpc::serve(pin, ports)?,
+        #[cfg(feature = "node")]
+        ("reader", args) => orethium_local::rpc::reader(args)?,
         ("mine" | "proof" | "gpu-job" | "gpu-verify" | "gpu-return", args) => {
             orethium_local::miner::command(command, args)?
         }

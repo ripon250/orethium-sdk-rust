@@ -36,6 +36,18 @@ pub(crate) struct Enrollment {
     pub hosts: Vec<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub successors: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "execution::operator_checkins"
+    )]
+    pub operator_checkins: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "execution::retained_ids"
+    )]
+    pub retained: Vec<u8>,
 }
 impl Enrollment {
     pub fn commitment(&self) -> Result<String> {
@@ -58,12 +70,23 @@ impl Enrollment {
             self.genesis["validatorKeys"].clone(),
         )?)
     }
-    pub fn load(dir: &Path, expected: &str) -> Result<Self> {
-        let file = File::open(dir.join("committee.json"))?;
+    fn read_config(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
         if file.metadata()?.len() > 65536 {
             return Err("Oversized committee".into());
         }
-        let cfg: Self = serde_json::from_reader(file.take(65537))?;
+        Ok(serde_json::from_reader(file.take(65537))?)
+    }
+    pub fn load(dir: &Path, expected: &str) -> Result<Self> {
+        if !crate::valid_hash(expected) {
+            return Err("Invalid enrollment commitment".into());
+        }
+        let next = dir.join(format!("committee-{expected}.json"));
+        let cfg = Self::read_config(&if next.try_exists()? {
+            next
+        } else {
+            dir.join("committee.json")
+        })?;
         if cfg.commitment()? != expected {
             return Err("Wrong enrollment commitment".into());
         }
@@ -71,6 +94,12 @@ impl Enrollment {
         crate::verify::validate_committee(&keys)?;
         let genesis_keys = cfg.genesis_keys()?;
         if keys.len() != genesis_keys.len()
+            || (cfg.successors.is_empty() && cfg.operator_checkins)
+            || (!cfg.retained.is_empty() && !cfg.operator_checkins)
+            || (!cfg.retained.is_empty()
+                && (cfg.successors.is_empty()
+                    || cfg.retained.len() >= keys.len()
+                    || cfg.retained.iter().any(|&id| usize::from(id) > keys.len())))
             || (!cfg.hosts.is_empty()
                 && (cfg.hosts.len() != keys.len()
                     || cfg.hosts.iter().any(|ip| !private_endpoint(*ip))))
@@ -96,6 +125,77 @@ impl Enrollment {
         }
         Replica::from_genesis(&cfg.pin, cfg.genesis.clone())?;
         Ok(cfg)
+    }
+    // Both the encrypted vault and the append-only journal stay bound to the
+    // *original* enrollment throughout uninterrupted service. Never re-seal or
+    // clone the signing key to install a later committee.
+    pub fn identity_pin(&self, dir: &Path, id: u8) -> Result<String> {
+        if !self.retained.contains(&id) {
+            return self.commitment();
+        }
+        let original = Self::read_config(&dir.join("committee.json"))?;
+        let i = usize::from(id.checked_sub(1).ok_or("Not a voter")?);
+        if original.pin != self.pin
+            || original.retained.contains(&id)
+            || original.keys()?.get(i) != self.keys()?.get(i)
+            || original.transport_keys.get(i) != self.transport_keys.get(i)
+            || original.host(id) != self.host(id)
+        {
+            return Err("Original operator identity required".into());
+        }
+        original.commitment()
+    }
+    pub fn check_successor(&self, target: &Self) -> Result<()> {
+        let previous = self.keys()?;
+        if target.pin != self.pin
+            || !target.operator_checkins
+            || target.genesis != self.genesis
+            || previous.len() != target.successors.len()
+            || target.transport_keys.len() != previous.len()
+            || target.retained.len() >= previous.len()
+            || (!target.retained.is_empty() && target.first_port != self.first_port)
+        {
+            return Err("Wrong successor network, port or seat count".into());
+        }
+        for (i, key) in previous.iter().enumerate() {
+            let id = (i + 1) as u8;
+            if target.retained.contains(&id) {
+                if target.successors[i] != *key
+                    || target.host(id) != self.host(id)
+                    || target.transport_keys[i] != self.transport_keys[i]
+                {
+                    return Err("Retained identity or endpoint changed".into());
+                }
+            } else if self.transport_keys.contains(&target.transport_keys[i])
+                || previous.contains(&target.successors[i])
+            {
+                return Err("Replacement requires fresh signing and transport keys".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn adopt(
+        &self,
+        dir: &Path,
+        target: &Self,
+        id: u8,
+        journal: &crate::journal::Journal,
+    ) -> Result<Value> {
+        self.check_successor(target)?;
+        if !target.retained.contains(&id)
+            || self.identity_pin(dir, id)? != target.identity_pin(dir, id)?
+            || !journal.active(target)?
+            || journal.pending().is_some()
+            || journal.permit().is_some()
+        {
+            return Err("Adoption requires a retained seat and the certified handoff".into());
+        }
+        let pin = target.commitment()?;
+        create(
+            &dir.join(format!("committee-{pin}.json")),
+            &serde_json::to_vec(target)?,
+        )?;
+        Ok(json!({"seat":id,"commitment":pin,"head":journal.progress()?}))
     }
     pub fn peer(&self, id: u8) -> u16 {
         self.first_port + u16::from(id) - 1
@@ -208,7 +308,7 @@ pub(crate) fn open(dir: &Path, cfg: &Enrollment, pass: &[u8]) -> Result<Identity
     if usize::from(seat) > cfg.transport_keys.len() {
         return Err("Invalid validator seat".into());
     }
-    let aad = format!("OTH/VAULT/1/{}/{seat}", cfg.commitment()?);
+    let aad = format!("OTH/VAULT/1/{}/{seat}", cfg.identity_pin(dir, seat)?);
     let key = Zeroizing::new(
         cipher(pass, &b[1..17])?
             .decrypt(
@@ -274,6 +374,8 @@ pub(crate) fn init(dir: &Path, count: usize, base: u16, pass: &[u8]) -> Result<V
         transport_keys: transports,
         hosts: vec![],
         successors: vec![],
+        operator_checkins: false,
+        retained: vec![],
     };
     let commitment = roster.commitment()?;
     let config = serde_json::to_vec(&roster)?;
@@ -376,6 +478,44 @@ pub(crate) fn register(dir: &Path, id: u8, ip: Ipv4Addr, pass: &[u8]) -> Result<
     Ok(public)
 }
 
+fn registrations(list: &Path) -> Result<Vec<Registration>> {
+    let file = File::open(list)?;
+    if file.metadata()?.len() > 512 * 1024 {
+        return Err("Oversized registrations".into());
+    }
+    Ok(serde_json::from_reader(file.take(512 * 1024 + 1))?)
+}
+
+/// A sparse update contains only the fresh registrations. Copy untouched
+/// seats exclusively from the independently pinned roster, never the manifest.
+pub(crate) fn replace(dir: &Path, old: &Enrollment, list: &Path) -> Result<Value> {
+    let entries = registrations(list)?;
+    let n = old.transport_keys.len();
+    if entries.is_empty() || entries.len() >= n {
+        return Err("Select at least one but fewer than all seats".into());
+    }
+    let mut target = old.clone();
+    target.operator_checkins = true;
+    target.successors = old.keys()?;
+    target.hosts = (1..=n as u8).map(|id| old.host(id)).collect();
+    target.retained = (1..=n as u8).collect();
+    let mut previous = 0;
+    for entry in entries {
+        if entry.id <= previous || usize::from(entry.id) > n {
+            return Err("Use distinct, ascending replacement IDs within this roster".into());
+        }
+        entry.check(entry.id)?;
+        previous = entry.id;
+        let i = usize::from(entry.id) - 1;
+        target.successors[i] = entry.key;
+        target.transport_keys[i] = entry.transport;
+        target.hosts[i] = entry.ip;
+        target.retained.retain(|&seat| seat != entry.id);
+    }
+    old.check_successor(&target)?;
+    write_roster(dir, &target)
+}
+
 pub(crate) fn assemble(
     dir: &Path,
     base: u16,
@@ -383,11 +523,7 @@ pub(crate) fn assemble(
     list: &Path,
     prior: Option<&Enrollment>,
 ) -> Result<Value> {
-    let file = File::open(list)?;
-    if file.metadata()?.len() > 512 * 1024 {
-        return Err("Oversized registrations".into());
-    }
-    let entries: Vec<Registration> = serde_json::from_reader(file.take(512 * 1024 + 1))?;
+    let entries = registrations(list)?;
     quorum_for(entries.len())?;
     validate_ports(base, entries.len())?;
     let mut transport_keys = Vec::new();
@@ -400,13 +536,6 @@ pub(crate) fn assemble(
         public.push(entry.key);
     }
     let (genesis, pin, successors) = if let Some(cfg) = prior {
-        if public.len() != cfg.keys()?.len()
-            || transport_keys
-                .iter()
-                .any(|k| cfg.transport_keys.contains(k))
-        {
-            return Err("Require fresh transport keys and unchanged seat count".into());
-        }
         (cfg.genesis.clone(), cfg.pin.clone(), public)
     } else {
         let genesis = execution::genesis(treasury, &public)?;
@@ -423,15 +552,24 @@ pub(crate) fn assemble(
         first_port: base,
         transport_keys,
         hosts,
+        operator_checkins: prior.is_some(),
         successors,
+        retained: vec![],
     };
+    if let Some(old) = prior {
+        old.check_successor(&roster)?;
+    }
+    write_roster(dir, &roster)
+}
+fn write_roster(dir: &Path, roster: &Enrollment) -> Result<Value> {
+    crate::verify::validate_committee(&roster.keys()?)?;
     let commitment = roster.commitment()?;
     directory(dir)?;
     create(&dir.join("committee.json"), &serde_json::to_vec(&roster)?)?;
     Enrollment::load(dir, &commitment)?;
     Ok(
         json!({"commitment":commitment,"genesis":roster.pin,"network":roster.genesis["network"],
-        "seats":roster.transport_keys.len(),"successor":!roster.successors.is_empty()}),
+        "seats":roster.transport_keys.len(),"retained":roster.retained,"successor":!roster.successors.is_empty()}),
     )
 }
 
@@ -448,6 +586,9 @@ pub(crate) fn enroll(dir: &Path, cfg: &Enrollment, pass: &[u8]) -> Result<Value>
     }
     let b = &raw[HEADER.len()..];
     let seat = b[0];
+    if cfg.retained.contains(&seat) {
+        return Err("Retained seats must adopt in their existing journal".into());
+    }
     let aad = format!("OTH/VAULT/1/{registration}/{seat}");
     let data = Zeroizing::new(
         cipher(pass, &b[1..17])?

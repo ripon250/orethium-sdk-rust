@@ -1,4 +1,4 @@
-# Build 18 · Private Rust validator network
+# Build 19 · Private Rust validator network
 
 Orethium and OTH are working names. Use disposable identities, private networks and test assets. Public launch remains disabled. This guide applies to the standalone Rust chain. Keep the application Devnet ledger and its keys separate. Every operator must run a compatible native build before a transition.
 
@@ -11,10 +11,11 @@ npm ci --ignore-scripts
 cargo test --manifest-path rust/Cargo.toml --locked --release
 cargo build --manifest-path rust/Cargo.toml --locked --release --bin oth
 node rust/node-interop.mjs rust/target/release/oth.exe
-node rust/operator-interop.mjs rust/target/release/oth.exe --load
+node rust/operator-interop.mjs rust/target/release/oth.exe --stake --load
+node rust/operator-interop.mjs rust/target/release/oth.exe --seven --stake
 ~~~
 
-The first exercise checks four and seven seats, proposer interruption, quorum loss, mining, payments and restart. The second uses four loopback addresses and eight independently generated identities across two committees. It checks the WebSocket feed, rotates the committee, replays the public snapshot on all four replacements, submits a payment and checks the same chain from genesis. Omit **--load** to skip the optional 1,024-transfer load exercise.
+The first exercise checks four and seven seats, proposer interruption, quorum loss, mining, payments and restart. The operator exercise uses four loopback addresses by default or seven with **--seven**. Each run replaces the whole committee, replays its public snapshot, replaces one more seat, tests signed readiness and confirms that the retained seats keep their original vaults and journals. It also checks the WebSocket feed, continues payments with only a quorum online and replays the chain from genesis. Add **--stake** to exercise delegation, epoch activation, reward claims and withdrawal. Add **--load** for a further 1,024 payments.
 
 The load test submits 64 batches of 16 individually signed Suite 04 payments, takes seat 1 offline for 16 batches and checks its recovered tip before continuing. It verifies every active peer's account balance and head after each batch. The wall-clock rate includes restart and extra checks. The per-phase rates time through the confirmed RPC receipt, separately including and excluding sequential wallet signing. No result from this single machine establishes capacity across multiple physical servers.
 
@@ -75,6 +76,8 @@ Invoke-OrethiumLocalRpc oth_getOperators
 | Call | Positional arguments | Interpretation |
 |---|---|---|
 | oth_getOperators | [] | Current signing keys, activation height, roster commitment and whether this service is still active |
+| oth_getPeerHealth | [] | Authenticated peer observations, compatible reservations, available voters and handoff status |
+| oth_getStake | [] or [address] | Bond owners, active signing addresses, delegated stake, proposer weights, rewards and optional per-address positions |
 | oth_getValidators | [] | Seat count, full quorum, required signatures and transition count |
 | oth_getHead | [] | Latest local finalized height, tip, state root and proposer order |
 | oth_getBlock | [height] | Full certificate or genesis |
@@ -92,7 +95,7 @@ oth validate $genesis
 
 ## Rotate signing operators
 
-A dedicated transition block commits the target enrollment and signing keys under the **old** committee's certificate. The new operators sign from the following height. Stake and reward ownership remain with the original bonded seats. Historical evidence is checked against the key active at its reported height. The roster size stays fixed, all operator key components must be fresh and history is capped at 64 transitions. This mechanism rotates signing authority. It does not add new bonded positions or open permissionless admission.
+A dedicated transition block commits the target enrollment and signing keys under the **old** committee's certificate. The new operators sign from the following height. Stake and reward ownership remain with the original bonded seats. Historical evidence is checked against the key active at its reported height. The roster size stays fixed and history is capped at 64 transitions. Every replaced seat needs two fresh signing components and a new transport identity. For individual replacements, signed readiness checks and the new attendance policy, read the [Build 19 operator procedure](OPERATORS-19.md). The steps below rotate all seats.
 
 1. Have all incoming operators run register with fresh directories, passphrases and operator identities. Collect and authenticate the new registrations as above. Check every host can reach its intended peers over the private network.
 2. Build the new public configuration using the active roster. The treasury and genesis remain unchanged. Distribute next-roster/committee.json and verify the returned target commitment independently.
@@ -103,7 +106,7 @@ oth node successor next-roster 24000 roster $commitment next-registrations.json
 Read-OperatorSecret incoming1 | oth node enroll incoming1 next-roster $target
 ~~~
 
-4. Pause submissions and synchronize the old committee. Check every old seat agrees on the same tip and has no pending vote. Stop the old services and inspect their journals. Complete the offline authorization on each old seat **only after agreement**. A permit is signed, persisted and tied to that exact parent. It restricts the seat's next vote. Inconsistent permits can halt the network. There is no operator override to erase a permit or a reservation.
+4. Pause submissions and synchronize the old committee. Check every old seat agrees on the same tip and has no pending vote. Stop the old services and inspect their journals. Prefer [signed readiness and authorize-checked](OPERATORS-19.md#verify-readiness-before-authorizing) across hosts. The manual authorize command below assumes the operators already verified the same head and target independently. Use only one authorization method per seat. A permit is signed, persisted and tied to that exact parent. It restricts the seat's next vote. Inconsistent permits can halt the network. There is no operator override to erase a permit or a reservation.
 
 ~~~powershell
 Read-OperatorSecret seat1 | oth node inspect seat1 $commitment

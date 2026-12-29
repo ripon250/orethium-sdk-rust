@@ -167,10 +167,7 @@ impl State {
                         && ((status == "cancelled" && at < s.release_at)
                             || (status == "released"
                                 && at >= s.release_at
-                                && self.accounts.contains_key(&s.to))) =>
-                {
-                    ()
-                }
+                                && self.accounts.contains_key(&s.to))) => {}
                 _ => return Err("Invalid Shield settlement".into()),
             }
         }
