@@ -58,7 +58,7 @@ impl<'a> Batch<'a> {
 
     fn words(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(44);
-        for chunk in self.challenge.chunks_exact(4) {
+        for chunk in self.challenge.as_chunks::<4>().0 {
             bytes.extend(chunk.iter().rev());
         }
         for n in [self.start, self.count, self.shift] {
@@ -75,7 +75,9 @@ impl<'a> Batch<'a> {
             .chain_update(self.challenge)
             .chain_update(self.start.to_be_bytes())
             .finalize();
-        for (raw, word) in bytes[4..].chunks_exact(4).zip(digest.chunks_exact(4)) {
+        let (actual, _) = bytes[4..].as_chunks::<4>();
+        let (expected, _) = digest.as_chunks::<4>();
+        for (raw, word) in actual.iter().zip(expected) {
             if raw.iter().rev().ne(word) {
                 return Err("GPU digest mismatch".into());
             }
@@ -312,7 +314,7 @@ mod tests {
         let mut output = 5u32.to_le_bytes().to_vec();
         let mut input = batch.challenge.to_vec();
         input.extend(batch.start.to_be_bytes());
-        for word in Sha256::digest(input).chunks_exact(4) {
+        for word in Sha256::digest(input).as_chunks::<4>().0 {
             output.extend(word.iter().rev());
         }
         assert_eq!(batch.check(&output).unwrap(), Some(173415));

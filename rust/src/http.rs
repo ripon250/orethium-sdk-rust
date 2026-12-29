@@ -61,7 +61,7 @@ pub(super) fn listen(listener: TcpListener, node: Arc<Seat>, peer: bool) -> Resu
     Err("Listener closed".into())
 }
 
-fn emission(state: &Value) -> Result<Value> {
+pub(crate) fn emission(state: &Value) -> Result<Value> {
     let now = now()?.max(state["timestamp"].as_u64().ok_or("Missing timestamp")?);
     let start = state["economy"]["startedAt"].as_u64().unwrap_or(now);
     let boundaries = era_boundaries(start);

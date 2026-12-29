@@ -12,6 +12,10 @@ mod gateway;
 #[cfg(feature = "node")]
 pub use gateway::reader;
 
+#[path = "recent.rs"]
+mod recent;
+pub(crate) use recent::Recent;
+
 const REQUEST_LIMIT: u64 = 2048;
 
 #[derive(Deserialize)]
@@ -21,7 +25,7 @@ struct Query {
     id: u32,
     method: String,
     #[serde(default)]
-    params: Vec<String>,
+    params: Vec<Value>,
 }
 
 fn ports(list: &str) -> Result<Vec<u16>> {
@@ -56,10 +60,11 @@ impl Sources {
             .into_iter()
             .map(|port| Client::with_timeout(port, std::time::Duration::from_secs(2)))
             .collect();
-        let replica = clients
+        let mut replica = clients
             .iter()
             .find_map(|client| Replica::connect(client, pin).ok())
             .ok_or("No source with the trusted genesis")?;
+        replica.recent = Some(Recent::default());
         Ok(Self {
             clients,
             replica,
@@ -97,30 +102,70 @@ impl Sources {
         if query.jsonrpc != "2.0" {
             return failure(id, -32600, "JSON-RPC 2.0 required");
         }
-        let address = match (query.method.as_str(), query.params.as_slice()) {
-            ("oth_getHead" | "oth_getSupply", []) => None,
-            ("oth_getAccount", [address]) if valid_address(address) => Some(address),
-            ("oth_getHead" | "oth_getSupply" | "oth_getAccount", _) => {
-                return failure(id, -32602, "Invalid parameters");
-            }
-            _ => return failure(id, -32601, "Unknown method"),
-        };
+        let method = query.method.as_str();
+        let params = query.params.as_slice();
+        if !matches!(
+            method,
+            "oth_getHead"
+                | "oth_getAccount"
+                | "oth_getSupply"
+                | "oth_getStake"
+                | "oth_getValidators"
+                | "oth_listTokens"
+                | "oth_getToken"
+                | "oth_portfolio"
+                | "oth_getAccounts"
+                | "oth_listNfts"
+                | "oth_getContract"
+                | "oth_recentBlocks"
+                | "oth_getReceiptSummary"
+                | "oth_getActivity"
+                | "oth_getMining"
+        ) {
+            return failure(id, -32601, "Unknown method");
+        }
         if self.refresh().is_err() {
             return failure(id, -32001, "No verified source at the current tip");
         }
         let Ok(progress) = self.replica.progress() else {
             return failure(id, -32002, "No verified head");
         };
-        let mut result = json!({"head":progress});
-        if let Some(address) = address {
-            let Ok(row) = self.replica.account(address) else {
-                return failure(id, -32602, "Invalid account");
-            };
-            result["account"] = row;
-        } else if query.method == "oth_getSupply" {
-            let state = self.replica.state();
-            result["supply"] = json!({"cap":state["supply"],"issued":state["issued"],"decimals":6});
-        }
+        let result = match (method, params) {
+            ("oth_getHead", []) => json!({"head":progress}),
+            ("oth_getAccount", [Value::String(address)]) if valid_address(address) => {
+                let Ok(row) = self.replica.account(address) else {
+                    return failure(id, -32602, "Invalid account");
+                };
+                json!({"head":progress,"account":row})
+            }
+            ("oth_getSupply", []) => {
+                let state = self.replica.state();
+                json!({"head":progress,"supply":{"cap":state["supply"],"issued":state["issued"],"decimals":6}})
+            }
+            #[cfg(feature = "node")]
+            ("oth_getMining", []) => {
+                let state = self.replica.state();
+                let Ok(emission) = crate::node::http::emission(state) else {
+                    return failure(id, -32002, "Mining data unavailable");
+                };
+                json!({"head":progress,"emission":emission,"epoch":state["economy"]["epoch"],"bits":state["difficulty"]["bits"].as_u64().unwrap_or(18)})
+            }
+            ("oth_recentBlocks" | "oth_getActivity" | "oth_getReceiptSummary", _) => {
+                let Some(recent) = self.replica.recent.as_ref() else {
+                    return failure(id, -32002, "Missing index");
+                };
+                let Ok(result) = recent.query(&progress, method, params) else {
+                    return failure(id, -32602, "Invalid history query");
+                };
+                result
+            }
+            _ => {
+                let Ok(result) = crate::views::state_query(&self.replica, method, params) else {
+                    return failure(id, -32602, "Invalid parameters");
+                };
+                result
+            }
+        };
         json!({"jsonrpc":"2.0","id":id,"result":result})
     }
 }

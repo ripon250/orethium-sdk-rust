@@ -12,6 +12,7 @@ pub mod rpc;
 mod transfer;
 #[cfg(feature = "node")]
 mod vault;
+mod views;
 pub mod wallet;
 pub use transfer::{HybridSigningKey, next_transaction_sequence, sign_transfer, signing_address};
 mod verify;

@@ -194,6 +194,92 @@ enum DeviceAction {
         id: String,
         to: String,
     },
+    ClaimEscrow {
+        network: String,
+        id: String,
+    },
+    RefundEscrow {
+        network: String,
+        id: String,
+    },
+    ClaimStream {
+        network: String,
+        id: String,
+    },
+    RefundMilestone {
+        network: String,
+        id: String,
+    },
+    CancelOrder {
+        network: String,
+        id: String,
+    },
+    Revoke {
+        network: String,
+        id: String,
+    },
+    RevokeSponsor {
+        network: String,
+        id: String,
+    },
+    ShieldCancel {
+        network: String,
+        id: String,
+    },
+    ShieldVeto {
+        network: String,
+        id: String,
+    },
+    ShieldRetire {
+        network: String,
+        id: String,
+    },
+    RevokeFile {
+        network: String,
+        id: String,
+    },
+
+    Vote {
+        network: String,
+        id: String,
+        yes: bool,
+    },
+    VoteChange {
+        network: String,
+        id: String,
+        yes: bool,
+    },
+    ShieldAdd {
+        network: String,
+        to: String,
+    },
+    ShieldRemove {
+        network: String,
+        to: String,
+    },
+    ShieldSend {
+        network: String,
+        to: String,
+        amount: u64,
+        #[serde(rename = "delayMs")]
+        delay_ms: u64,
+    },
+    CreateEscrow {
+        network: String,
+        to: String,
+        amount: u64,
+        #[serde(rename = "unlockAt")]
+        unlock_at: u64,
+        #[serde(rename = "expiresAt")]
+        expires_at: u64,
+    },
+    LockToken {
+        network: String,
+        symbol: String,
+        amount: u64,
+        #[serde(rename = "unlockAt")]
+        unlock_at: u64,
+    },
     CancelPayment {
         network: String,
         id: String,
@@ -221,6 +307,18 @@ fn transaction_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
 }
+
+// ID-only instructions refer to ledger state the offline device cannot
+// inspect. Include the complete ID and a distinct verb in every review.
+fn reference_review(id: &str, intent: &str) -> Result<String> {
+    if !transaction_id(id) {
+        return Err("Invalid referenced transaction".into());
+    }
+    Ok(format!("{intent}\n\nREFERENCE TRANSACTION\n{id}"))
+}
+
+const MILLISECONDS_PER_DAY: u64 = 86_400_000;
+const MAX_SAFE_TIMESTAMP: u64 = 9_007_199_254_740_991;
 
 impl DeviceOrder {
     /// An offline review is a statement of intent. It cannot attest to the
@@ -378,6 +476,176 @@ impl DeviceOrder {
                 (
                     network,
                     format!("TRANSFER NFT OWNERSHIP\n\nISSUE TRANSACTION\n{id}\n\nRECIPIENT\n{to}"),
+                )
+            }
+            DeviceAction::ClaimEscrow { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "CLAIM MATURED ESCROW\nVERIFY THE BENEFICIARY AND AMOUNT",
+                )?,
+            ),
+            DeviceAction::RefundEscrow { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "REFUND EXPIRED ESCROW\nVERIFY THE REFUND WINDOW AND AMOUNT",
+                )?,
+            ),
+            DeviceAction::ClaimStream { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "CLAIM VESTED STREAM BALANCE\nVERIFY THE ASSET AND ACCRUED UNITS",
+                )?,
+            ),
+            DeviceAction::RefundMilestone { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "REFUND EXPIRED MILESTONE\nVERIFY THE UNRELEASED BALANCE",
+                )?,
+            ),
+            DeviceAction::CancelOrder { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "CANCEL LIMIT ORDER\nVERIFY THE MARKET AND RETURN OF RESERVED FUNDS",
+                )?,
+            ),
+            DeviceAction::Revoke { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "REVOKE AGENT GRANT\nVERIFY THE AGENT AND SPENDING AUTHORITY",
+                )?,
+            ),
+            DeviceAction::RevokeSponsor { network, id } => (
+                network,
+                reference_review(id, "REVOKE FEE SPONSORSHIP\nVERIFY THE SPONSORED ACCOUNT")?,
+            ),
+            DeviceAction::ShieldCancel { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "CANCEL DELAYED PAYMENT\nVERIFY THAT THE RELEASE TIME HAS NOT PASSED",
+                )?,
+            ),
+            DeviceAction::ShieldVeto { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "VETO EMERGENCY RECOVERY\nBLOCK THE PENDING STANDBY TAKEOVER",
+                )?,
+            ),
+            DeviceAction::ShieldRetire { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "RETIRE STANDBY KEY\nREMOVE THIS STANDBY RECOVERY AUTHORITY",
+                )?,
+            ),
+            DeviceAction::RevokeFile { network, id } => (
+                network,
+                reference_review(
+                    id,
+                    "REVOKE FILE CERTIFICATE\nTHE ORIGINAL CERTIFICATE REMAINS ON THE LEDGER",
+                )?,
+            ),
+
+            DeviceAction::Vote { network, id, yes }
+            | DeviceAction::VoteChange { network, id, yes } => {
+                let ballot = if matches!(self.action, DeviceAction::VoteChange { .. }) {
+                    "STAKE-WEIGHTED CHANGE"
+                } else {
+                    "PROPOSAL"
+                };
+                let choice = if *yes { "YES" } else { "NO" };
+                (
+                    network,
+                    reference_review(
+                        id,
+                        &format!(
+                            "VOTE {choice} ON {ballot}\nVERIFY THE PROPOSAL AND REVIEW PERIOD"
+                        ),
+                    )?,
+                )
+            }
+            DeviceAction::ShieldAdd { network, to }
+            | DeviceAction::ShieldRemove { network, to } => {
+                if !recipient(to) {
+                    return Err("Invalid Shield contact".into());
+                }
+                let intent = if matches!(self.action, DeviceAction::ShieldAdd { .. }) {
+                    "ADD SHIELD CONTACT\nTRUST AFTER 24 HOURS"
+                } else {
+                    "REMOVE SHIELD CONTACT"
+                };
+                (network, format!("{intent}\n\nCONTACT\n{to}"))
+            }
+            DeviceAction::ShieldSend {
+                network,
+                to,
+                amount,
+                delay_ms,
+            } => {
+                if !recipient(to)
+                    || !units(*amount)
+                    || !(30_000..=30 * MILLISECONDS_PER_DAY).contains(delay_ms)
+                {
+                    return Err("Invalid delayed payment".into());
+                }
+                (
+                    network,
+                    format!(
+                        "RESERVE {} OTH FOR DELAYED PAYMENT\nRELEASE DELAY  {delay_ms} MS\nCANCEL ONLY BEFORE RELEASE\n\nRECIPIENT\n{to}",
+                        format_oth(*amount)
+                    ),
+                )
+            }
+            DeviceAction::CreateEscrow {
+                network,
+                to,
+                amount,
+                unlock_at,
+                expires_at,
+            } => {
+                if !recipient(to)
+                    || !units(*amount)
+                    || *unlock_at == 0
+                    || unlock_at >= expires_at
+                    || *expires_at > MAX_SAFE_TIMESTAMP
+                    // Creation must strictly precede unlock, and the ledger
+                    // limits total time from creation to expiry to one year.
+                    || expires_at - unlock_at >= 365 * MILLISECONDS_PER_DAY
+                {
+                    return Err("Invalid escrow amount, recipient or window".into());
+                }
+                (
+                    network,
+                    format!(
+                        "CREATE ESCROW FOR {} OTH\nUNLOCK  {unlock_at} UNIX MS\nEXPIRES  {expires_at} UNIX MS\nVERIFY FUTURE WINDOW ON YOUR NODE\n\nBENEFICIARY\n{to}",
+                        format_oth(*amount)
+                    ),
+                )
+            }
+            DeviceAction::LockToken {
+                network,
+                symbol,
+                amount,
+                unlock_at,
+            } => {
+                if !issued_symbol(symbol)
+                    || !units(*amount)
+                    || !(1..=MAX_SAFE_TIMESTAMP).contains(unlock_at)
+                {
+                    return Err("Invalid issued-token lock".into());
+                }
+                (
+                    network,
+                    format!(
+                        "LOCK ISSUED TOKEN  {symbol}\n{amount} ATOMIC UNITS\nUNLOCK  {unlock_at} UNIX MS\nVERIFY FUTURE WINDOW AND DECIMALS ON YOUR NODE"
+                    ),
                 )
             }
             DeviceAction::CancelPayment { network, id } => {

@@ -27,7 +27,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth node checkin DIR PIN                          Sign this seat's current attendance only
   oth node snapshot DIR PIN FILE                    Export a public certified snapshot
   oth node bootstrap DIR PIN FILE SHA3_DIGEST       Verify and import a pinned archive
-  Node keys require a private passphrase via standard input. See docs/NATIVE-19.md.
+  Node keys require a private passphrase via standard input. See docs/NATIVE-20.md.
   oth status [GENESIS_HASH]     Read chain status and committee size
   oth account ADDRESS [GENESIS_HASH]  Check an account without printing details
   oth account --show ADDRESS [GENESIS_HASH]  Show holdings on a private terminal

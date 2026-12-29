@@ -103,6 +103,7 @@ pub struct Replica {
     keys: Vec<ValidatorKey>,
     state: Value,
     head: Progress,
+    pub(crate) recent: Option<crate::rpc::Recent>,
     timestamp: u64,
 }
 
@@ -147,6 +148,7 @@ impl Replica {
             keys,
             state,
             head,
+            recent: None,
             timestamp: 0,
         })
     }
@@ -298,6 +300,11 @@ impl Replica {
         persist()?;
         if let Some(keys) = successor {
             self.keys = keys;
+        }
+        // Reader indexing is opt-in and only observes a certified, executed,
+        // durably accepted block. No lookup data participates in consensus.
+        if let Some(recent) = &mut self.recent {
+            recent.record(&head, block.timestamp, block.votes.len(), &block.txs);
         }
         self.timestamp = block.timestamp;
         self.state = next;

@@ -1,6 +1,6 @@
-# Build 19 · Replace a signing operator
+# Build 20 · Replace a signing operator
 
-Use this procedure only on the standalone private Rust network. Start with [independent enrollment](NATIVE-19.md#enrollment-and-trust). Keep all hosts on a mutually reachable private IPv4 network. Keep each RPC listener on loopback. Use the same compatible binary on every validator and reader before issuing the first Build 19 handoff.
+Use this procedure only on the standalone private Rust network. Start with [independent enrollment](NATIVE-20.md#enrollment-and-trust). Keep all hosts on a mutually reachable private IPv4 network. Keep each RPC listener on loopback. Use the same compatible binary on every validator and reader before issuing the first Build 20 handoff.
 
 | Fixed rule | Four seats | Seven seats |
 |---|---:|---:|
@@ -14,7 +14,7 @@ The bond, its penalties and its accrued owner rewards stay in the same seat. The
 
 ## Check the running network
 
-Run the following on each machine with the local RPC helper from the [native guide](NATIVE-19.md#local-rpc-and-websocket-heads). Change its loopback port to the one assigned to that seat. Every probe contacts only the configured peers.
+Run the following on each machine with the local RPC helper from the [native guide](NATIVE-20.md#local-rpc-and-websocket-heads). Change its loopback port to the one assigned to that seat. Every probe contacts only the configured peers.
 
 ~~~powershell
 Invoke-OrethiumLocalRpc oth_sync
@@ -100,7 +100,7 @@ Repeat **adopt** for each retained seat. It writes only a public committee file 
 
 ## Check attendance, stake and rewards
 
-Optional check-ins on new Build 19 handoffs require the current operator's key under **checkin-v2**. Genesis and historical enrollments retain the previous **checkin-v1** rules for replay. A certified switch to the new policy cannot revert. An existing check-in for the same seat still counts for the current epoch. To generate an attendance transaction, stop just that seat after synchronizing, then run the following command.
+Optional check-ins on new Build 20 handoffs require the current operator's key under **checkin-v2**. Genesis and historical enrollments retain the previous **checkin-v1** rules for replay. A certified switch to the new policy cannot revert. An existing check-in for the same seat still counts for the current epoch. To generate an attendance transaction, stop just that seat after synchronizing, then run the following command.
 
 ~~~powershell
 $checkin = Read-OperatorSecret seat1 | oth node checkin seat1 $target
