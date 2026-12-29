@@ -126,7 +126,7 @@ fn page(replica: &Replica) -> Result<String> {
 <header><div class="brand">ORETHIUM</div><nav><span>PRIVATE NETWORK</span><a href="/">REFRESH ↻</a></nav></header>
 <section class="hero"><p class="label">● VERIFIED HEAD &nbsp; / &nbsp; LOCAL EXPLORER</p>
 <h1>BLOCK <span>#<span id="height">{height}</span></span></h1>
-<div class="meta"><span><b>{transactions}</b> TRANSACTIONS</span><span><b>{votes}</b> VOTES</span><span><b>{epoch}</b> EPOCH</span></div>
+<div class="meta"><span><b>{transactions}</b> {tx_label}</span><span><b>{votes}</b> VOTES</span><span><b>{epoch}</b> EPOCH</span></div>
 <div class="tip"><span class="label">TIP</span> <code id="tip">{tip}</code></div></section>
 <div class="grid">
 <article><h2>COMMITTEE</h2><p class="metric">{quorum} OF {seats} <small>QUORUM</small></p><p>NEXT LEAD · V{next:02}</p></article>
@@ -145,6 +145,11 @@ fn page(replica: &Replica) -> Result<String> {
 </main></body></html>"#,
         height = head.height,
         transactions = head.transactions,
+        tx_label = if head.transactions == 1 {
+            "TRANSACTION"
+        } else {
+            "TRANSACTIONS"
+        },
         votes = head.votes,
         epoch = number(&state["economy"]["epoch"])?,
         tip = escape(&head.tip),

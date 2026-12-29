@@ -55,6 +55,35 @@ enum Record {
         block: Value,
     },
 }
+// A worker may pack a prospective final record and compute its checksum.
+// It has no journal handle and cannot append or advance the durable head.
+struct EncodedRecord {
+    previous: [u8; 32],
+    bytes: Vec<u8>,
+    sum: [u8; 32],
+}
+impl EncodedRecord {
+    fn new(record: &Record, previous: [u8; 32]) -> Result<Self> {
+        let bytes = serde_json::to_vec(record)?;
+        if bytes.len() > MAX_ENTRY {
+            return Err("Journal limit exceeded".into());
+        }
+        let bytes = frames::pack(bytes)?;
+        let sum = Self::hash(previous, &bytes);
+        Ok(Self {
+            previous,
+            bytes,
+            sum,
+        })
+    }
+    fn hash(previous: [u8; 32], bytes: &[u8]) -> [u8; 32] {
+        Sha3_256::new()
+            .chain_update(previous)
+            .chain_update(bytes)
+            .finalize()
+            .into()
+    }
+}
 struct Log {
     file: File,
     checksum: [u8; 32],
@@ -86,22 +115,21 @@ impl Log {
         Ok(Some((start, serde_json::from_slice(&raw)?)))
     }
     fn hash(&self, bytes: &[u8]) -> [u8; 32] {
-        Sha3_256::new()
-            .chain_update(self.checksum)
-            .chain_update(bytes)
-            .finalize()
-            .into()
+        EncodedRecord::hash(self.checksum, bytes)
     }
     fn append(&mut self, record: &Record) -> Result<u64> {
-        if self.fault {
-            return Err("Unhealthy storage".into());
+        let frame = EncodedRecord::new(record, self.checksum)?;
+        self.append_encoded(frame)
+    }
+    fn append_encoded(&mut self, frame: EncodedRecord) -> Result<u64> {
+        let EncodedRecord {
+            previous,
+            bytes,
+            sum,
+        } = frame;
+        if self.fault || previous != self.checksum {
+            return Err("Unhealthy storage or changed journal head".into());
         }
-        let bytes = serde_json::to_vec(record)?;
-        if bytes.len() > MAX_ENTRY {
-            return Err("Journal limit exceeded".into());
-        }
-        let bytes = frames::pack(bytes)?;
-        let sum = self.hash(&bytes);
         let start = self.offset;
         self.fault = true;
         if self.file.seek(SeekFrom::End(0))? != start {
@@ -179,6 +207,23 @@ pub(crate) struct Journal {
     permit: Option<Value>,
     // Store record positions instead of retaining every full certificate in RAM.
     blocks: Vec<(u64, [u8; 32])>,
+}
+/// Only returned after the exact proposal has passed execution and acquired
+/// its durable lock. Borrow the journal until the local signature is checked.
+pub(crate) struct ReservedVote<'a> {
+    journal: &'a Journal,
+    signer: &'a HybridSigningKey,
+    public: Vec<u8>,
+    hash: String,
+}
+impl ReservedVote<'_> {
+    pub(crate) fn sign(self) -> Result<Value> {
+        let id = self.journal.seat;
+        let msg = vote_message(id, &self.hash);
+        let sig = self.signer.sign_envelope(&msg)?;
+        verify_envelope(&self.public, &msg, &sig)?;
+        Ok(json!({"id":id,"signature":BASE64.encode(&sig)}))
+    }
 }
 impl Journal {
     pub fn open(dir: &Path, seat: u8, cfg: &Enrollment) -> Result<Self> {
@@ -374,6 +419,18 @@ impl Journal {
         candidate: &Value,
         now: u64,
     ) -> Result<Value> {
+        self.reserve_vote(signer, proposer, eligible, locks, candidate, now)?
+            .sign()
+    }
+    pub(crate) fn reserve_vote<'a>(
+        &'a mut self,
+        signer: &'a HybridSigningKey,
+        proposer: u8,
+        eligible: &[u8],
+        locks: &[u8],
+        candidate: &Value,
+        now: u64,
+    ) -> Result<ReservedVote<'a>> {
         if !eligible.contains(&self.seat) {
             return Err("Local voter absent".into());
         }
@@ -402,10 +459,12 @@ impl Journal {
             self.log.append(&row)?;
             self.pending = Some(candidate.clone());
         }
-        let msg = vote_message(self.seat, &hash);
-        let sig = signer.sign_envelope(&msg)?;
-        verify_envelope(&public, &msg, &sig)?;
-        Ok(json!({"id":self.seat,"signature":BASE64.encode(&sig)}))
+        Ok(ReservedVote {
+            journal: self,
+            signer,
+            public,
+            hash,
+        })
     }
     // Restore the exact, locally verified proposal from the durable vote
     // reservation. Never build a block from partial peer-supplied fields.
@@ -429,10 +488,27 @@ impl Journal {
         };
         let index = &mut self.blocks;
         let log = &mut self.log;
-        let progress = self.replica.commit_durable(&block, || {
-            let pos = log.append(&record)?;
-            index.push((pos, previous));
-            Ok(())
+        let progress = std::thread::scope(|scope| {
+            // One optional worker per locked journal, only for large batches.
+            // Serialization can overlap verification, but even a complete
+            // frame is dropped on any error before the persistence callback.
+            let worker = if block["txs"].as_array().is_some_and(|rows| rows.len() >= 8) {
+                std::thread::Builder::new()
+                    .stack_size(4 << 20)
+                    .spawn_scoped(scope, || EncodedRecord::new(&record, previous))
+                    .ok()
+            } else {
+                None
+            };
+            self.replica.commit_durable(&block, || {
+                let pos = match worker {
+                    Some(job) => log
+                        .append_encoded(job.join().map_err(|_| "Journal encoding interrupted")??)?,
+                    None => log.append(&record)?,
+                };
+                index.push((pos, previous));
+                Ok(())
+            })
         })?;
         self.pending = None;
         self.permit = None;
@@ -464,6 +540,7 @@ mod tests {
         cfg: Enrollment,
         voters: Vec<HybridSigningKey>,
         payment: Value,
+        treasury: HybridSigningKey,
     }
 
     impl Drop for Fixture {
@@ -523,6 +600,7 @@ mod tests {
                 cfg,
                 voters,
                 payment,
+                treasury,
             };
             initialize(&f.dir, 1, &f.cfg.commitment()?)?;
             Ok(f)
@@ -803,6 +881,71 @@ mod tests {
             journal.vote(&f.voters[0], 1, LIVE, &[], &p, 1)?;
         }
         assert_eq!(journal.commit(f.certify(&p, vote)?)?.height, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_reservation_survives_without_issuing_a_vote() -> Result<()> {
+        let f = Fixture::new()?;
+        let p = f.proposal(1)?;
+        let mut journal = f.open()?;
+        {
+            let _unissued = journal.reserve_vote(&f.voters[0], 1, LIVE, &[], &p, 1)?;
+        }
+        drop(journal);
+        let mut recovered = f.open()?;
+        assert_eq!(recovered.pending(), Some(&p));
+        assert!(
+            recovered
+                .vote(&f.voters[0], 1, LIVE, &[], &f.proposal(2)?, 2)
+                .is_err()
+        );
+        let vote = recovered.vote(&f.voters[0], 1, LIVE, &[], &p, 2)?;
+        assert_eq!(recovered.commit(f.certify(&p, vote)?)?.height, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_record_encoding_cannot_publish_invalid_votes_or_stale_frames() -> Result<()> {
+        let f = Fixture::new()?;
+        let mut journal = f.open()?;
+        let mut txs = vec![f.payment.clone()];
+        for nonce in 2..=8 {
+            txs.push(f.treasury.sign_transfer(
+                f.cfg.genesis["network"].as_str().unwrap(),
+                nonce,
+                &f.voters[0].address()?,
+                42,
+                "Journal batch",
+            )?);
+        }
+        let proposal = journal.propose(&journal.progress()?, &txs, None, 1)?;
+        let before = journal.log.checksum;
+        let local = journal.vote(&f.voters[0], 1, LIVE, &[], &proposal, 1)?;
+        let block = f.certify(&proposal, local)?;
+        let stale = EncodedRecord::new(
+            &Record::Finalize {
+                block: block.clone(),
+            },
+            before,
+        )?;
+        let size = fs::metadata(f.path())?.len();
+        assert!(journal.log.append_encoded(stale).is_err());
+        for offset in [1, 38973] {
+            let mut bad = block.clone();
+            mutate_signature(&mut bad["votes"][2], offset)?;
+            assert!(journal.commit(bad).is_err());
+            assert_eq!(journal.pending(), Some(&proposal));
+            assert_eq!(fs::metadata(f.path())?.len(), size);
+            assert_eq!(journal.progress()?.height, 0);
+        }
+        let head = journal.commit(block.clone())?;
+        assert_eq!(head.transactions, 8);
+        assert_eq!(head.votes, 3);
+        drop(journal);
+        let mut reopened = f.open()?;
+        assert_eq!(reopened.progress()?.tip, head.tip);
+        assert_eq!(reopened.block(1)?, block);
         Ok(())
     }
 }

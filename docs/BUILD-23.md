@@ -1,14 +1,20 @@
-# Build 22 · Operating Orethium locally
+# Build 23 · Operating Orethium locally
 
 Orethium and OTH are working names for an experimental chain. Use isolated test data and disposable keys. Keep local RPC ports private. No external audit, monetary value, public genesis or production approval is implied.
 
 ## What changed
 
+* Start a [Rust wallet portal](PORTAL-23.md) that serves the browser client, checks a pinned history and accepts only signed transactions. Mining uses either a browser worker or an explicitly paired local Rust miner.
+* Use a [native private pool](POOL-23.md) to issue work tickets and check mining proofs. The claimant approves a signed claim and distribution together.
+* Use the SDK submitActions method for a bounded batch of transfers, multi-recipient payments, staking, reward claims, token transfers and mining. The old submission method remains restricted to transfers.
+* The validator sends peer proposals after its durable reservation while it signs its own vote. The final certificate still requires the full hybrid quorum.
+
+
 * Run the validator supervisor, local treasury transfer, archive comparison and browser explorer in Rust without a Node runtime. The existing npm launchers keep their sealed enrollments.
-* The [admission procedure](ADMISSION-22.md) binds incoming and incumbent signatures to one replacement plan and motion. Operators must explicitly issue permits. The handoff still needs its own certified block.
+* The [admission procedure](ADMISSION-23.md) binds incoming and incumbent signatures to one replacement plan and motion. Operators must explicitly issue permits. The handoff still needs its own certified block.
 * Nine GET routes expose verified views on the Rust reader and gateway. The SDK reconciles up to 28 original transaction IDs in one history scan. Each signed payment remains separately verifiable.
 * The [compiler guide](TYPESCRIPT.md) covers strict checking for the application and tooling, including browser scenarios, wallet tests and release checks.
-* Check Windows application integrity offline and verify Android qualification inputs. A new [review command](REVIEW-22.md#check-the-reviewed-downloads) checks every payload against the catalog the reviewers signed.
+* Check Windows application integrity offline and verify Android qualification inputs. A new [review command](REVIEW-23.md#check-the-reviewed-downloads) checks every payload against the catalog the reviewers signed.
 
 ## Choose one ledger
 
@@ -24,10 +30,10 @@ These ledgers have different genesis hashes, treasuries and storage. A credit on
 
 ## Install a trusted executable
 
-Use the full Build 22 source checkout and Node.js 24.21 or newer. On Windows x64 obtain the signed catalog and the Rust tools ZIP from the [same release](https://github.com/ripon250/orethium/releases/tag/v0.11.0-dev.22). Keep the original archives in a separate directory. Verify the files from a trusted checkout before extracting them. For a complete catalog place all sixteen original release assets together.
+Use the full Build 23 source checkout and Node.js 24.21 or newer. On Windows x64 obtain the signed catalog and the Rust tools ZIP from the [same release](https://github.com/ripon250/orethium/releases/tag/v0.11.0-dev.23). Keep the original archives in a separate directory. Verify the files from a trusted checkout before extracting them. For a complete catalog place all sixteen original release assets together.
 
 ```powershell
-node tools/verify-downloads.mjs C:\Downloads\Orethium22
+node tools/verify-downloads.mjs C:\Downloads\Orethium23
 npm run install:native -- C:\OrethiumTools\oth.exe
 npm start
 ```
@@ -55,8 +61,8 @@ The supervisor uses current-user DPAPI on Windows by default. Other platforms re
 Use a new private directory and a trusted executable. The commands below show arguments. For each key operation, feed one line of 20–1024 passphrase bytes from a trusted secret manager through standard input. Keep secrets out of command arguments. Use the same passphrase for initialization, service and local funding. Each vault is encrypted separately under a shared administrative secret. One host controls every process.
 
 ~~~text
-oth node init lab22 4 23800
-oth cluster serve lab22 COMMITMENT
+oth node init lab23 4 23800
+oth cluster serve lab23 COMMITMENT
 ~~~
 
 Record the enrollment commitment and genesis digest printed by initialization separately. Substitute the first in cluster commands and the second for GENESIS_HASH. To run seven seats, specify 7 at initialization. Reserve base through base+6 for peers and base+10 through base+16 for RPC. Never copy a live signer into another directory.
@@ -66,8 +72,8 @@ The supervisor checks each seat number, port and genesis before declaring readin
 Run these separately in a second terminal. Only the first needs the passphrase. Funding signs exactly 1,000 test OTH. Supply the next treasury sequence after the address. The transaction ID appears on stderr before submission for reconciliation after interruption. JSON success requires verified finality.
 
 ~~~text
-oth cluster fund lab22 COMMITMENT RECIPIENT_ADDRESS 1
-oth cluster audit lab22 COMMITMENT
+oth cluster fund lab23 COMMITMENT RECIPIENT_ADDRESS 1
+oth cluster audit lab23 COMMITMENT
 oth explorer GENESIS_HASH 23810,23811 19778
 ~~~
 
@@ -85,7 +91,7 @@ A second terminal in the same checkout, with the same vault settings, can issue 
 npm run fund -- RECIPIENT_ADDRESS 1
 ```
 
-Ctrl+C requests a clean stop. Keep the entire data directory together for restart. A missing enrollment, changed port configuration or wrong credentials stop startup. Preserve the files and investigate interrupted initialization offline. Never delete a journal or vote reservation to restart a validator. Read the [operator guide](NATIVE-22.md) for separately administered seats. They use explicit enrollment rather than the shared supervisor.
+Ctrl+C requests a clean stop. Keep the entire data directory together for restart. A missing enrollment, changed port configuration or wrong credentials stop startup. Preserve the files and investigate interrupted initialization offline. Never delete a journal or vote reservation to restart a validator. Read the [operator guide](NATIVE-23.md) for separately administered seats. They use explicit enrollment rather than the shared supervisor.
 
 ## Local native RPC
 
@@ -117,7 +123,7 @@ Send JSON-RPC 2.0 over HTTP POST to http://127.0.0.1:23810/rpc with Content-Type
 | oth_submit | [[signedTransaction,...]] | Submit signed operations. Verify the returned certificate and all recipient details. |
 | oth_sync | [] | Recover certified blocks from authenticated peers |
 
-For token pages start with an empty string and a limit from 1 to 100. Continue from next until null. Recheck the tip across pages and restart on a tip change for a consistent snapshot. For WebSocket, recovery and handoff operations see [native operators](NATIVE-22.md).
+For token pages start with an empty string and a limit from 1 to 100. Continue from next until null. Recheck the tip across pages and restart on a tip change for a consistent snapshot. For WebSocket, recovery and handoff operations see [native operators](NATIVE-23.md).
 
 ## Run a separate verified reader
 
@@ -199,7 +205,7 @@ npm run benchmark:native -- 60
 
 For Windows use the .exe suffix with the operator test. Native benchmarks use fresh disposable accounts, local listeners and genuine hybrid signatures. One 32-transfer warm-up precedes the requested number of measured blocks. With-signing throughput includes preparation and signing of every individual transfer. Use the additional --serial argument to measure the original serial signer. Pre-signed timing starts at submission. Both stop at receipt. Every active tip and balance is checked separately. These measurements exclude WAN latency and are unsuitable as public capacity estimates.
 
-### Short Build 22 measurements
+### Historical short Build 22 measurements
 
 On a single Windows computer with eight libuv workers we measured eight blocks after a warm-up, with 32 separately signed payments per block. The time includes payment preparation, signing and a receipt. For comparison the serial signer used the same workload. These figures describe this setup only. Median pre-signed throughput omits wallet signing.
 

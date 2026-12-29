@@ -10,6 +10,8 @@ mod mesh;
 pub mod miner;
 #[cfg(feature = "node")]
 pub mod node;
+#[cfg(feature = "node")]
+pub mod pool;
 pub mod rpc;
 mod transfer;
 #[cfg(feature = "node")]

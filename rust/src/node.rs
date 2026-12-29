@@ -5,7 +5,7 @@ use crate::verify::digest;
 use crate::{
     HybridSigningKey, Result, execution,
     journal::Journal,
-    mesh::{Channel, Mesh},
+    mesh::{Channel, Mesh, PeerFrame},
     quorum_for,
     validator::Progress,
     vault::{self, Enrollment},
@@ -80,11 +80,48 @@ struct Session {
 }
 fn ask(channel: &mut Channel, job: Value) -> Result<Value> {
     channel.send(&job)?;
+    reply(channel)
+}
+fn reply(channel: &mut Channel) -> Result<Value> {
     let mut answer = channel.receive()?;
     if answer.get("result").is_none() {
         return Err("Peer declined the request".into());
     }
     Ok(answer["result"].take())
+}
+
+// Each worker validates both vote components against its own authenticated
+// channel identity. No transport flags enter a block or a signing message.
+fn checked_vote(vote: Value, id: u8, hash: &str, keys: &[String]) -> Result<Value> {
+    if vote["id"] != id || id == 0 {
+        return Err("Wrong voting seat".into());
+    }
+    let sig = vote["signature"]
+        .as_str()
+        .filter(|s| s.len() == 51_968)
+        .ok_or("Missing Suite 04 vote")?;
+    let bytes = BASE64.decode(sig.as_bytes())?;
+    if bytes.first() != Some(&4) || BASE64.encode(&bytes) != sig {
+        return Err("Invalid vote encoding".into());
+    }
+    let public = keys.get(usize::from(id) - 1).ok_or("Unknown voter")?;
+    verify_envelope(
+        &BASE64.decode(public.as_bytes())?,
+        &vote_message(id, hash),
+        &bytes,
+    )?;
+    Ok(vote)
+}
+fn request_votes(
+    peers: &mut [Session],
+    frame: &PeerFrame,
+    hash: &str,
+    keys: &[String],
+) -> Vec<(u8, Value)> {
+    exchange_using(peers, |channel| {
+        channel.send_frame(frame)?;
+        checked_vote(reply(channel)?, channel.peer(), hash, keys)
+    })
 }
 
 // Bound fan-out by the enrolled committee size. Each worker owns a separate
@@ -498,12 +535,34 @@ impl Seat {
         let mut votes = Vec::new();
         let mut compact = std::collections::BTreeSet::new();
         let locks = self.locks(&body)?;
-        if pending.as_ref().is_none_or(|p| p == &body) && permit.as_ref() == body.get("handoff") {
-            let mut guard = self.chain()?;
-            if !guard.active(&self.cfg)? {
-                return Err("Inactive proposal roster".into());
-            }
-            votes.push(guard.vote(&self.signer, self.id, &eligible, &locks, &body, now()?)?);
+        let keys = self.cfg.keys()?;
+        let proposal =
+            PeerFrame::encode(&json!({"op":"vote","candidate":body,"eligible":eligible}))?;
+        let remote = if pending.as_ref().is_none_or(|p| p == &body)
+            && permit.as_ref() == body.get("handoff")
+        {
+            let (local, remote) = thread::scope(|scope| -> Result<_> {
+                let mut guard = self.chain()?;
+                if !guard.active(&self.cfg)? {
+                    return Err("Inactive proposal roster".into());
+                }
+                let reservation =
+                    guard.reserve_vote(&self.signer, self.id, &eligible, &locks, &body, now()?)?;
+                // A reservation has already been fsynced at this point. Exchange
+                // the validated proposal while producing our own vote. Release
+                // the lock immediately after signing, before waiting on any peer.
+                let collecting = thread::Builder::new()
+                    .stack_size(4 << 20)
+                    .spawn_scoped(scope, || request_votes(&mut peers, &proposal, &hash, &keys))?;
+                let local = reservation.sign();
+                drop(guard);
+                let remote = collecting
+                    .join()
+                    .map_err(|_| "Vote collection interrupted")?;
+                Ok((local?, remote))
+            })?;
+            votes.push(local);
+            remote
         } else {
             self.chain()?.reader()?.check_proposal(
                 self.id,
@@ -512,29 +571,13 @@ impl Seat {
                 body.clone(),
                 now()?,
             )?;
-        }
-        let keys = self.cfg.keys()?;
-        let proposal = json!({"op":"vote","candidate":body,"eligible":eligible});
-        for (id, vote) in exchange(&mut peers, &proposal) {
-            if vote["id"] != id {
-                continue;
+            request_votes(&mut peers, &proposal, &hash, &keys)
+        };
+        for (id, mut vote) in remote {
+            if vote["compactCommit"] == true {
+                compact.insert(id);
             }
-            let Some(sig) = vote.get("signature").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(signature) = BASE64.decode(sig.as_bytes()) else {
-                continue;
-            };
-            if BASE64.encode(&signature) != sig {
-                continue;
-            }
-            let public = BASE64.decode(keys[usize::from(id) - 1].as_bytes())?;
-            if verify_envelope(&public, &vote_message(id, &hash), &signature).is_ok() {
-                if vote["compactCommit"] == true {
-                    compact.insert(id);
-                }
-                votes.push(json!({"id":id,"signature":sig}));
-            }
+            votes.push(json!({"id":id,"signature":vote["signature"].take()}));
         }
         if votes.len() < threshold {
             return Err("Certificate incomplete. Retry the exact signed batch".into());
@@ -818,6 +861,27 @@ mod recovery;
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    #[test]
+    fn vote_worker_binds_the_authenticated_seat_hash_and_both_components() -> Result<()> {
+        let key = HybridSigningKey::generate()?;
+        let keys = vec![BASE64.encode(&key.public_key())];
+        let hash = "b".repeat(64);
+        let raw = key.sign_envelope(&vote_message(1, &hash))?;
+        let vote = json!({"id":1,"signature":BASE64.encode(&raw),"compactCommit":true});
+        assert_eq!(checked_vote(vote.clone(), 1, &hash, &keys)?, vote);
+        assert!(checked_vote(vote.clone(), 0, &hash, &keys).is_err());
+        assert!(checked_vote(vote.clone(), 2, &hash, &keys).is_err());
+        assert!(checked_vote(vote.clone(), 1, &"a".repeat(64), &keys).is_err());
+        for offset in [0, 1, 38973] {
+            let mut edited = raw.clone();
+            edited[offset] ^= 1;
+            let mut invalid = vote.clone();
+            invalid["signature"] = json!(BASE64.encode(&edited));
+            assert!(checked_vote(invalid, 1, &hash, &keys).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn commit_compatibility_and_missing_reservation_fallback() -> Result<()> {

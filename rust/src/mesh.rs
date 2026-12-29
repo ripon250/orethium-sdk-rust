@@ -281,6 +281,19 @@ impl Wire {
     }
 }
 
+/// A single bounded serialization for the same immutable proposal on several
+/// independently authenticated channels. Never construct one from raw wire bytes.
+pub(crate) struct PeerFrame(Vec<u8>);
+impl PeerFrame {
+    pub(crate) fn encode(message: &Value) -> Result<Self> {
+        let bytes = serde_json::to_vec(message)?;
+        if bytes.len() > FRAME_LIMIT {
+            return Err("Oversized peer frame".into());
+        }
+        Ok(Self(bytes))
+    }
+}
+
 /// A channel is returned only after authentication. A partial, oversized or
 /// malformed frame poisons the connection, so bytes cannot be reinterpreted.
 pub struct Channel {
@@ -294,14 +307,15 @@ impl Channel {
     }
 
     pub fn send(&mut self, message: &Value) -> Result<()> {
+        let frame = PeerFrame::encode(message).inspect_err(|_| self.wire = None)?;
+        self.send_frame(&frame)
+    }
+    pub(crate) fn send_frame(&mut self, message: &PeerFrame) -> Result<()> {
         let mut wire = self.wire.take().ok_or("Closed peer channel")?;
-        let bytes = serde_json::to_vec(message)?;
-        if bytes.len() > FRAME_LIMIT {
-            return Err("Oversized peer frame".into());
-        }
+        let bytes = &message.0;
         let frame = wire.frame();
         frame.write_all(&u32::try_from(bytes.len())?.to_be_bytes())?;
-        frame.write_all(&bytes)?;
+        frame.write_all(bytes)?;
         frame.flush()?;
         self.wire = Some(wire);
         Ok(())

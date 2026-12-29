@@ -1,6 +1,6 @@
 # Orethium Rust node tools
 
-Build 22 includes a standalone loopback validator network, durable vote journals, authenticated peer sessions, offline wallet bindings and a native GPU search tool. The library supports offline signing, certified replay, native OTH execution and CPU mining. The CLI can also follow a pinned chain and submit candidate proofs to a previously paired local wallet. See the [Build 22 guide](../docs/BUILD-22.md) for instructions, supported actions and limits. Legacy compatibility APIs remain separate from the Suite 04 validator and replica.
+Build 23 includes a standalone loopback validator network, durable vote journals, authenticated peer sessions, offline wallet bindings and a native GPU search tool. The library supports offline signing, certified replay, native OTH execution and CPU mining. The CLI can also follow a pinned chain and submit candidate proofs to a previously paired local wallet. See the [Build 23 guide](../docs/BUILD-23.md) for instructions, supported actions and limits. Legacy compatibility APIs remain separate from the Suite 04 validator and replica.
 
 ## Build and run
 
@@ -15,7 +15,7 @@ cargo run --release --locked -- to-units 12.000001
 cargo run --release --locked -- from-units 12000001
 ```
 
-Start the application network from the project root with `npm run preview`. For `npm start` the standalone Rust operator API defaults to port 23810. Follow docs/BUILD-22.md for native RPC on that separate ledger. In a second terminal, return to this Rust directory and run these PowerShell commands.
+Start the application network from the project root with `npm run preview`. For `npm start` the standalone Rust operator API defaults to port 23810. Follow docs/BUILD-23.md for native RPC on that separate ledger. In a second terminal, return to this Rust directory and run these PowerShell commands.
 
 ```powershell
 $oth = '.\target\release\oth.exe'

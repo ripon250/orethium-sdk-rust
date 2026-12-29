@@ -9,6 +9,9 @@ use std::{
 };
 
 const HELP: &str = "ORETHIUM LOCAL CLIENT
+  oth portal GENESIS_PIN SOURCE_PORTS LISTEN_PORT [--supervised]  Local wallet and paired mining
+  oth pool credential FILE          Create a new private pool capability
+  oth pool serve GENESIS_PIN SOURCE_PORT LISTEN_PORT CONFIG   Local work and settlement service
   oth cluster serve DIRECTORY COMMITMENT [--supervised]   Run all local validator processes
   oth cluster audit DIRECTORY COMMITMENT   Replay and compare every local archive
   oth cluster fund DIRECTORY COMMITMENT ADDRESS SEQUENCE   Send 1000 local test OTH and verify
@@ -32,7 +35,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth node checkin DIR PIN                          Sign this seat's current attendance only
   oth node snapshot DIR PIN FILE                    Export a public certified snapshot
   oth node bootstrap DIR PIN FILE SHA3_DIGEST       Verify and import a pinned archive
-  Node keys require a private passphrase via standard input. See docs/NATIVE-22.md.
+  Node keys require a private passphrase via standard input. See docs/NATIVE-23.md.
   oth status [GENESIS_HASH]     Read chain status and committee size
   oth account ADDRESS [GENESIS_HASH]  Check an account without printing details
   oth account --show ADDRESS [GENESIS_HASH]  Show holdings on a private terminal
@@ -100,6 +103,10 @@ fn run() -> Result<()> {
     let command = args.first().map_or("help", String::as_str);
     let params = &args[args.len().min(1)..];
     match (command, params) {
+        #[cfg(feature = "node")]
+        ("portal", args) => orethium_local::rpc::portal(args)?,
+        #[cfg(feature = "node")]
+        ("pool", args) => orethium_local::pool::command(args)?,
         #[cfg(feature = "node")]
         ("cluster", args) => orethium_local::cluster::command(args)?,
         #[cfg(feature = "node")]

@@ -1,4 +1,4 @@
-# Build 22 · Governed operator admission
+# Build 23 · Governed operator admission
 
 This optional private-network procedure gives each operator a way to verify a proposed change before issuing a local handoff permit. It applies to an existing roster of four or seven bonded seats. A replacement receives signing responsibility for the seat. Bond ownership, delegations, penalties and account balances follow the existing ledger rules.
 
@@ -20,7 +20,7 @@ Every participating machine replays its own journal under an exclusive lock. It 
 
 ## Prepare the parent and motion
 
-1. Follow the private enrollment and replacement procedure in [the operator guide](OPERATORS-22.md). Each new operator generates an encrypted local identity, shares only the public registration and enrolls against the independently authenticated target roster. Existing operators retain their vault and append-only journal.
+1. Follow the private enrollment and replacement procedure in [the operator guide](OPERATORS-23.md). Each new operator generates an encrypted local identity, shares only the public registration and enrolls against the independently authenticated target roster. Existing operators retain their vault and append-only journal.
 2. Pause submissions, compare the certified heads and stop the participating validator processes. Unresolved votes or permits must be reconciled through the normal protocol. Never delete a journal to clear a reservation.
 3. Agree on a nonempty motion file of at most 1 MiB. Include the proposed operator changes, rationale, responsibilities and the process for handling an outage. Every participant must review the actual file and compare the pinned roster digests through a trusted channel. The program verifies exact bytes and cannot judge the quality of the motion.
 4. Export the certified parent snapshot from an incumbent. Have each entrant verify the snapshot digest independently and replay the snapshot into its newly enrolled target vault. An entrant with a stale parent cannot accept the plan.
@@ -70,7 +70,7 @@ Read-OperatorSecret seat1 | oth node authorize-governed seat1 $pin next-roster $
 
 Here `authorized=true` refers only to that one local permit. The plan deadline limits when the permit can be issued. It does not revoke an already persisted permit. Before the deadline, coordinate enough operators to finish the ceremony. The normal block vote and certificate checks remain mandatory.
 
-Restart the incumbent committee, compare `oth_getPeerHealth`, then submit `oth_handoff` for the agreed target. Verify the finalized certificate before incoming operators bootstrap the post-handoff snapshot and retained operators adopt the new commitment. Follow [the finalization procedure](OPERATORS-22.md#finalize-and-switch).
+Restart the incumbent committee, compare `oth_getPeerHealth`, then submit `oth_handoff` for the agreed target. Verify the finalized certificate before incoming operators bootstrap the post-handoff snapshot and retained operators adopt the new commitment. Follow [the finalization procedure](OPERATORS-23.md#finalize-and-switch).
 
 ## Reproduce the private checks
 

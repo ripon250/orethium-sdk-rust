@@ -60,7 +60,13 @@ fn is_baseline(bits: &u8) -> bool {
     *bits == baseline()
 }
 
-fn challenge(network: &str, from: &str, nonce: u64, epoch: u64, bits: u8) -> Result<[u8; 32]> {
+pub(crate) fn challenge(
+    network: &str,
+    from: &str,
+    nonce: u64,
+    epoch: u64,
+    bits: u8,
+) -> Result<[u8; 32]> {
     if !valid_hash(network)
         || !valid_address(from)
         || !(1..=SAFE).contains(&nonce)
@@ -73,7 +79,7 @@ fn challenge(network: &str, from: &str, nonce: u64, epoch: u64, bits: u8) -> Res
     Ok(Sha256::digest(body.as_bytes()).into())
 }
 
-fn prefix_zeros(input: &mut [u8; 36], solution: u32) -> u32 {
+pub(crate) fn prefix_zeros(input: &mut [u8; 36], solution: u32) -> u32 {
     input[32..].copy_from_slice(&solution.to_be_bytes());
     let hash = Sha256::digest(*input);
     u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]).leading_zeros()
@@ -338,7 +344,7 @@ impl Pair {
             return Err("Pairing exceeds 2048 bytes".into());
         }
         let pair: Self = serde_json::from_slice(data).map_err(|_| "Malformed miner pairing")?;
-        if pair.format != "OTH-PAIR-1"
+        if !matches!(pair.format.as_str(), "OTH-PAIR-1" | "OTH-PAIR-2")
             || pair.port < 1024
             || !valid_hash(&pair.network)
             || !valid_hash(&pair.token)
@@ -374,9 +380,12 @@ impl Pair {
         let status = node.status_pinned(genesis)?;
         if status.network != self.network
             || status.validator_suite != Some(4)
-            || status.profile != "devnet"
             || status.read_only
-            || status.gateway
+            || match self.format.as_str() {
+                "OTH-PAIR-1" => status.gateway || status.profile != "devnet",
+                "OTH-PAIR-2" => !status.gateway,
+                _ => true,
+            }
             || status.treasury == self.from
         {
             return Err("Expected the paired Suite 04 Devnet and a non-treasury recipient".into());

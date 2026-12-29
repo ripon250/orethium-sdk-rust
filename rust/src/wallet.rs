@@ -146,6 +146,11 @@ struct Destination {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum DeviceAction {
+    Mine {
+        network: String,
+        epoch: u64,
+        solution: u32,
+    },
     Transfer {
         network: String,
         to: String,
@@ -335,6 +340,21 @@ impl DeviceOrder {
         let recipient = |to: &str| valid_address(to) && self.from != to;
         let units = |amount: u64| (1..=SUPPLY).contains(&amount);
         let (network, details) = match &self.action {
+            DeviceAction::Mine {
+                network,
+                epoch,
+                solution,
+            } => {
+                if *epoch > 9_007_199_254_740_991 {
+                    return Err("Invalid mining epoch".into());
+                }
+                (
+                    network,
+                    format!(
+                        "CLAIM MINING REWARD FOR THIS ACCOUNT\nEPOCH  {epoch}\nPROOF  {solution}\nVALIDATORS CHECK THE PROOF AND AVAILABLE REWARD."
+                    ),
+                )
+            }
             DeviceAction::Transfer {
                 network,
                 to,
@@ -809,6 +829,34 @@ mod tests {
         }
         let out = request(&*raw, br#"{"op":"address"}"#).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["suite"], 4);
+    }
+
+    #[test]
+    fn mining_approval_is_bound_to_account_epoch_nonce_and_proof() -> Result<()> {
+        let key = HybridSigningKey::generate()?;
+        let from = key.address()?;
+        let order = |epoch: u64, solution: u64, nonce: u64| {
+            serde_json::from_value::<DeviceOrder>(json!({
+                "format":"OTH-REQUEST-1","chainId":CHAIN_ID,"from":from,"nonce":nonce,
+                "action":{"type":"mine","network":"a".repeat(64),"epoch":epoch,"solution":solution}
+            }))
+        };
+        let request = order(0, 77, 1)?;
+        let review = request.review(&from)?;
+        assert!(review.contains("EPOCH  0\nPROOF  77"));
+        assert!(order(0, 1 << 32, 1).is_err());
+        assert!(order(1 << 53, 77, 1)?.review(&from).is_err());
+        assert!(order(1, 77, 1)?.approve(&key, &review).is_err());
+        assert!(order(0, 78, 1)?.approve(&key, &review).is_err());
+        assert!(order(0, 77, 2)?.approve(&key, &review).is_err());
+        assert!(
+            request
+                .review(&HybridSigningKey::generate()?.address()?)
+                .is_err()
+        );
+        let signed = request.approve(&key, &review)?;
+        assert_eq!(authenticated_signer(&signed)?, from);
+        Ok(())
     }
 
     #[test]

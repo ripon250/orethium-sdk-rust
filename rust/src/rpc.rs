@@ -11,6 +11,11 @@ use std::io::{self, BufRead, Read, Write};
 mod dashboard;
 #[cfg(feature = "node")]
 pub use dashboard::explorer;
+#[cfg(feature = "node")]
+#[path = "portal.rs"]
+mod application;
+#[cfg(feature = "node")]
+pub use application::portal;
 
 #[cfg(feature = "node")]
 #[path = "reader.rs"]

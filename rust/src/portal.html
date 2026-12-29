@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orethium · Native wallet</title><link rel="stylesheet" href="/portal.css"><script type="module" src="/portal.js"></script></head>
+<body><main>
+<header><span class="brand"><i></i> ORETHIUM</span><span id="connection">CONNECTING</span><button id="lock" class="sub" disabled>Lock wallet</button></header>
+<section class="feature"><div><small>Suite 04 &nbsp; / &nbsp; Native Rust Devnet</small><h1>Wallet<span>.</span></h1>
+<p id="address">Create a test wallet or open an encrypted backup.</p></div>
+<div class="quantity"><small>Available balance</small><strong><b id="balance">—</b> <em>OTH</em></strong>
+<div id="holdings">Test assets only</div></div></section>
+<aside role="status" id="note">Only use disposable test keys. Keep your backup and password separate.</aside>
+<div class="columns">
+<article id="access"><small>01 &nbsp; / &nbsp; Local keys</small><h2>Open a wallet</h2>
+<label>Encrypted backup for import<input type="file" id="backup" accept=".json,application/json"></label>
+<label>Wallet password<input type="password" id="password" autocomplete="off" maxlength="256" placeholder="At least 16 characters for a new wallet"></label>
+<div class="row"><button id="create">Create &amp; back up</button><button class="sub" id="open">Open backup</button></div>
+<p>New wallets download an encrypted JSON file. Keep it safe. This service cannot recover a lost password.</p></article>
+<article id="payments" hidden><small>01 &nbsp; / &nbsp; Hybrid approval</small><h2>Move funds</h2>
+<label>Operation<select id="operation"><option value="transfer">Send OTH</option><option value="stake">Stake OTH</option><option value="unstake">Unstake OTH</option><option value="claimRewards">Claim staking rewards</option></select></label>
+<label id="recipient">Recipient address<input id="to" spellcheck="false" placeholder="OTH…" autocomplete="off"></label>
+<label id="seat" hidden>Validator<select id="validator"></select></label>
+<label id="units">Amount in OTH<input id="amount" inputmode="decimal" placeholder="0.000000"></label>
+<div class="row"><button id="review">Review transaction</button><button id="save" class="sub">Save backup</button></div></article>
+<article><small>02 &nbsp; / &nbsp; Continuous rewards</small><h2>Mining</h2>
+<div class="pair"><div><small>Next reward</small><strong id="reward">—</strong></div><div><small>Target</small><strong id="bits">—</strong></div></div>
+<p id="mining">Start one browser worker or download a pairing file for a local miner. Your unlocked wallet automatically signs mining claims until stopped or locked.</p>
+<div class="row"><button id="start" disabled>Start CPU</button><button class="sub" id="pair" disabled>Pair miner</button><button class="stop" id="stop" disabled>Stop</button></div>
+<details><summary>Connect the Rust miner</summary><p>After pairing, run this in the download folder. Keep this page open. Delete the pairing file when finished.</p><code id="command">Awaiting pairing</code></details></article>
+<article><small>03 &nbsp; / &nbsp; Portfolio</small><h2>Issued tokens</h2><p id="tokens">Open a wallet to view token balances.</p><button id="more" class="sub" hidden>Next token page</button></article>
+<article><small>04 &nbsp; / &nbsp; Certified history</small><h2>Latest blocks</h2><div id="blocks"></div></article></div>
+<details class="ledger"><summary>Verify your network</summary><p>Compare the genesis hash with your local validator before signing. This network has its own balances.</p><code id="genesis">Connecting</code><p>ML-DSA-65 + SLH-DSA-SHA2-192f &nbsp; / &nbsp; Public launch disabled</p></details>
+<footer>Orethium · Build 23 <span>Local wallet · Test currency only</span></footer>
+<dialog id="approve"><small>Review every field before signing</small><h2>Confirm transaction</h2><code id="summary"></code><div class="row"><button id="send">Sign &amp; submit</button><button id="cancel" class="sub">Cancel</button></div></dialog>
+</main></body></html>

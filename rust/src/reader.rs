@@ -50,12 +50,18 @@ struct Envelope {
 /// Reject unrecognized fields and forwarding secrets. This endpoint only
 /// accepts already signed, ordinary Suite 04 transfers. Wallets are never loaded.
 fn relay(source: &mut Sources, query: super::Query) -> Value {
+    submit(source, query, false)
+}
+
+/// The browser and operator gateway share the same verified submit path.
+/// The legacy transfer-only method keeps its original action restrictions.
+pub(super) fn submit(source: &mut Sources, query: super::Query, actions: bool) -> Value {
     let id = Some(query.id);
     let bad = || {
         super::failure(
             id,
             -32602,
-            "Expected a verified tip and 1 to 48 signed transfers",
+            "Expected a verified tip and 1 to 48 signed transactions",
         )
     };
     let [Value::String(tip), Value::Array(rows)] = query.params.as_slice() else {
@@ -64,7 +70,24 @@ fn relay(source: &mut Sources, query: super::Query) -> Value {
     if query.jsonrpc != "2.0"
         || !crate::valid_hash(tip)
         || !(1..=48).contains(&rows.len())
-        || rows.iter().any(|tx| tx["action"]["type"] != "transfer")
+        || rows.iter().any(|tx| {
+            if actions {
+                !matches!(
+                    tx["action"]["type"].as_str(),
+                    Some(
+                        "transfer"
+                            | "multiTransfer"
+                            | "stake"
+                            | "unstake"
+                            | "claimRewards"
+                            | "sendToken"
+                            | "mine"
+                    )
+                )
+            } else {
+                tx["action"]["type"] != "transfer"
+            }
+        })
     {
         return bad();
     }
@@ -159,6 +182,19 @@ fn receive(socket: &mut TcpStream, shared: &Shared, writable: bool) -> Result<(u
         return projection(shared, &header.path);
     }
     if header.size >= REQUEST_LIMIT as usize && (!writable || header.size > 3 * 1024 * 1024) {
+        // Always discard rejected payloads within the HTTP framing and time
+        // limits. Closing the socket with unread bytes can reset it on Windows
+        // before the caller receives the 413. No JSON or replica state is used.
+        let mut left = header.size - (used - header.start);
+        while left > 0 {
+            socket.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+            let chunk = left.min(bytes.len());
+            let count = socket.read(&mut bytes[..chunk])?;
+            if count == 0 {
+                break;
+            }
+            left -= count;
+        }
         return Err(std::io::Error::from(ErrorKind::FileTooLarge).into());
     }
     let mut body = Vec::from(&bytes[header.start..used]);
@@ -176,9 +212,15 @@ fn receive(socket: &mut TcpStream, shared: &Shared, writable: bool) -> Result<(u
     state.last_stream_refresh = None;
     let reply = if writable
         && let Ok(q) = serde_json::from_slice::<super::Query>(&body)
-        && q.method == "oth_submitVerified"
-    {
-        relay(&mut state.source, q)
+        && matches!(
+            q.method.as_str(),
+            "oth_submitVerified" | "oth_submitActions"
+        ) {
+        if q.method == "oth_submitActions" {
+            submit(&mut state.source, q, true)
+        } else {
+            relay(&mut state.source, q)
+        }
     } else if body.len() >= REQUEST_LIMIT as usize {
         return Err(std::io::Error::from(ErrorKind::FileTooLarge).into());
     } else {
