@@ -1,4 +1,4 @@
-//! Independent, read-only HTTP and WebSocket gateway. A single replica per
+//! Independent, read-only by default HTTP and WebSocket gateway. A single replica per
 //! process ensures all connections share one monotonically verified history.
 use super::{REQUEST_LIMIT, Sources, ports};
 use crate::{Result, node::http, validator::Progress};
@@ -47,7 +47,51 @@ struct Envelope {
     id: u32,
 }
 
-fn receive(socket: &mut TcpStream, shared: &Shared) -> Result<(u16, Value)> {
+/// Reject unrecognized fields and forwarding secrets. This endpoint only
+/// accepts already signed, ordinary Suite 04 transfers. Wallets are never loaded.
+fn relay(source: &mut Sources, query: super::Query) -> Value {
+    let id = Some(query.id);
+    let bad = || {
+        super::failure(
+            id,
+            -32602,
+            "Expected a verified tip and 1 to 48 signed transfers",
+        )
+    };
+    let [Value::String(tip), Value::Array(rows)] = query.params.as_slice() else {
+        return bad();
+    };
+    if query.jsonrpc != "2.0"
+        || !crate::valid_hash(tip)
+        || !(1..=48).contains(&rows.len())
+        || rows.iter().any(|tx| tx["action"]["type"] != "transfer")
+    {
+        return bad();
+    }
+    let Ok(port) = source.refresh() else {
+        return super::failure(id, -32001, "No synchronized source");
+    };
+    let Ok(head) = source.replica.progress() else {
+        return super::failure(id, -32002, "No verified head");
+    };
+    // The preflight pin is not a signed timelock. Never retry on another
+    // upstream when the outcome is unknown, including a concurrent new block.
+    if &head.tip != tip {
+        return super::failure(id, -32003, "Stale preflight tip");
+    }
+    let ids: Vec<_> = rows.iter().map(|tx| tx["id"].clone()).collect();
+    match crate::node::submit_verified(&mut source.replica, port, rows.clone()) {
+        Ok(next) => {
+            json!({"jsonrpc":"2.0","id":id,"result":{"head":next,"previousTip":tip,"ids":ids}})
+        }
+        Err(_) => super::failure(
+            id,
+            -32004,
+            "Unconfirmed. Reconcile original IDs before retrying",
+        ),
+    }
+}
+fn receive(socket: &mut TcpStream, shared: &Shared, writable: bool) -> Result<(u16, Value)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut bytes = [0u8; 4096];
     let mut used = 0;
@@ -78,13 +122,14 @@ fn receive(socket: &mut TcpStream, shared: &Shared) -> Result<(u16, Value)> {
     if header.path != "/rpc" {
         return Ok((404, json!({"error":"Use POST /rpc"})));
     }
-    if header.size >= REQUEST_LIMIT as usize {
+    if header.size >= REQUEST_LIMIT as usize && (!writable || header.size > 3 * 1024 * 1024) {
         return Err(std::io::Error::from(ErrorKind::FileTooLarge).into());
     }
     let mut body = Vec::from(&bytes[header.start..used]);
     while body.len() < header.size {
         socket.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-        let count = socket.read(&mut bytes[..header.size - body.len()])?;
+        let chunk = (header.size - body.len()).min(bytes.len());
+        let count = socket.read(&mut bytes[..chunk])?;
         if count == 0 {
             return Err("Truncated JSON".into());
         }
@@ -93,15 +138,24 @@ fn receive(socket: &mut TcpStream, shared: &Shared) -> Result<(u16, Value)> {
     let Envelope { id } = serde_json::from_slice(&body)?;
     let mut state = shared.lock().map_err(|_| "Replica unavailable")?;
     state.last_stream_refresh = None;
-    let reply = state.source.request(&body);
+    let reply = if writable
+        && let Ok(q) = serde_json::from_slice::<super::Query>(&body)
+        && q.method == "oth_submitVerified"
+    {
+        relay(&mut state.source, q)
+    } else if body.len() >= REQUEST_LIMIT as usize {
+        return Err(std::io::Error::from(ErrorKind::FileTooLarge).into());
+    } else {
+        state.source.request(&body)
+    };
     if !reply["id"].is_null() && reply["id"] != id {
         return Err("Mismatched reply".into());
     }
     Ok((200, reply))
 }
 
-fn serve(mut socket: TcpStream, shared: Shared) -> Result<()> {
-    let (status, value) = receive(&mut socket, &shared).unwrap_or_else(|error| {
+fn serve(mut socket: TcpStream, shared: Shared, writable: bool) -> Result<()> {
+    let (status, value) = receive(&mut socket, &shared, writable).unwrap_or_else(|error| {
         let status = match error
             .downcast_ref::<std::io::Error>()
             .map(std::io::Error::kind)
@@ -119,6 +173,14 @@ fn serve(mut socket: TcpStream, shared: Shared) -> Result<()> {
 /// Bind only after enrollment and replay. A zero port asks the OS for a port.
 /// The sole stdout record is the ready signal for a supervising application.
 pub fn reader(args: &[String]) -> Result<()> {
+    run(args, false)
+}
+
+pub fn writer(args: &[String]) -> Result<()> {
+    run(args, true)
+}
+
+fn run(args: &[String], writable: bool) -> Result<()> {
     // Supervisors keep stdin open for the lifetime of the listener. The
     // standalone command deliberately works with a closed terminal stdin.
     let supervised = args.last().is_some_and(|arg| arg == "--supervised");
@@ -128,7 +190,7 @@ pub fn reader(args: &[String]) -> Result<()> {
         args
     };
     let [pin, list, port] = args else {
-        return Err("reader GENESIS_PIN SOURCE_PORTS LISTEN_PORT".into());
+        return Err("Expected GENESIS_PIN SOURCE_PORTS LISTEN_PORT".into());
     };
     let local: u16 = port.parse()?;
     let upstream = ports(list)?;
@@ -161,7 +223,11 @@ pub fn reader(args: &[String]) -> Result<()> {
         source,
         last_stream_refresh: None,
     }));
-    println!("{}", json!({"port":bound,"genesis":pin}));
+    let mut ready = json!({"port":bound,"genesis":pin});
+    if writable {
+        ready["writable"] = json!(true);
+    }
+    println!("{ready}");
     std::io::stdout().flush()?;
     let busy = Arc::new(AtomicUsize::new(0));
     for connection in listener.incoming() {
@@ -179,7 +245,7 @@ pub fn reader(args: &[String]) -> Result<()> {
         let shared = state.clone();
         thread::Builder::new().stack_size(8 << 20).spawn(move || {
             let _permit = permit;
-            let _ = serve(socket, shared);
+            let _ = serve(socket, shared, writable);
         })?;
     }
     Err("Reader stopped".into())

@@ -27,7 +27,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth node checkin DIR PIN                          Sign this seat's current attendance only
   oth node snapshot DIR PIN FILE                    Export a public certified snapshot
   oth node bootstrap DIR PIN FILE SHA3_DIGEST       Verify and import a pinned archive
-  Node keys require a private passphrase via standard input. See docs/NATIVE-20.md.
+  Node keys require a private passphrase via standard input. See docs/NATIVE-21.md.
   oth status [GENESIS_HASH]     Read chain status and committee size
   oth account ADDRESS [GENESIS_HASH]  Check an account without printing details
   oth account --show ADDRESS [GENESIS_HASH]  Show holdings on a private terminal
@@ -35,6 +35,7 @@ const HELP: &str = "ORETHIUM LOCAL CLIENT
   oth validate GENESIS_HASH [--watch]   Replay finalized native blocks, optionally follow the tip
   oth replica GENESIS_HASH      Validate proposals and certificates over stdio
   oth rpc GENESIS_HASH PORTS    Read pinned state via JSON-RPC over stdio
+  oth gateway GENESIS_PIN SOURCE_PORTS LISTEN_PORT  Verify reads and relay signed transactions locally
   oth reader GENESIS_PIN SOURCE_PORTS LISTEN_PORT  Serve verified read-only data over loopback
   oth mine PAIR_FILE GENESIS_HASH THREADS   Run local CPU mining until stopped
   oth proof JOB_FILE THREADS   Solve one offline work ticket or pool job
@@ -99,6 +100,8 @@ fn run() -> Result<()> {
         ("rpc", [pin, ports]) => orethium_local::rpc::serve(pin, ports)?,
         #[cfg(feature = "node")]
         ("reader", args) => orethium_local::rpc::reader(args)?,
+        #[cfg(feature = "node")]
+        ("gateway", args) => orethium_local::rpc::writer(args)?,
         ("mine" | "proof" | "gpu-job" | "gpu-verify" | "gpu-return", args) => {
             orethium_local::miner::command(command, args)?
         }

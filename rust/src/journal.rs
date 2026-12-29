@@ -238,7 +238,7 @@ impl Journal {
                     let time = proposal["timestamp"]
                         .as_u64()
                         .ok_or("Missing reservation time")?;
-                    replica.check_proposal(proposer, &eligible, &[], proposal.clone(), time)?;
+                    replica.prepare_proposal(proposer, &eligible, &[], proposal.clone(), time)?;
                     pending = Some(proposal);
                 }
                 Record::Finalize { block } => {
@@ -332,6 +332,16 @@ impl Journal {
     pub fn progress(&self) -> Result<Progress> {
         self.reader()?.progress()
     }
+    pub(crate) fn propose(
+        &mut self,
+        head: &Progress,
+        txs: &[Value],
+        handoff: Option<&Value>,
+        now: u64,
+    ) -> Result<Value> {
+        self.reader()?;
+        self.replica.propose(head, txs, handoff, now)
+    }
     pub fn pending(&self) -> Option<&Value> {
         self.pending.as_ref()
     }
@@ -377,8 +387,8 @@ impl Journal {
         }
         require_suite04(candidate)?;
         let (hash, _) =
-            self.reader()?
-                .check_proposal(proposer, eligible, locks, candidate.clone(), now)?;
+            self.replica
+                .prepare_proposal(proposer, eligible, locks, candidate.clone(), now)?;
         if let Some(old) = &self.pending {
             if old != candidate {
                 return Err("Conflicting vote at reserved height".into());
@@ -396,6 +406,19 @@ impl Journal {
         let sig = signer.sign_envelope(&msg)?;
         verify_envelope(&public, &msg, &sig)?;
         Ok(json!({"id":self.seat,"signature":BASE64.encode(&sig)}))
+    }
+    // Restore the exact, locally verified proposal from the durable vote
+    // reservation. Never build a block from partial peer-supplied fields.
+    // The ordinary commit path still checks every signature and fsyncs.
+    pub(crate) fn seal(&mut self, hash: &str, votes: Vec<Value>) -> Result<Progress> {
+        let mut block = self
+            .pending
+            .as_ref()
+            .filter(|p| p["hash"] == hash)
+            .ok_or("Missing matching reservation")?
+            .clone();
+        block["votes"] = Value::Array(votes);
+        self.commit(block)
     }
     pub fn commit(&mut self, block: Value) -> Result<Progress> {
         require_suite04(&block)?;
@@ -712,6 +735,74 @@ mod tests {
         }
         fs::write(f.path(), &full)?;
         assert_eq!(f.open()?.pending(), Some(&f.proposal(1)?));
+        Ok(())
+    }
+
+    fn mutate_signature(record: &mut Value, offset: usize) -> Result<()> {
+        let mut bytes = BASE64.decode(record["signature"].as_str().unwrap().as_bytes())?;
+        bytes[offset] ^= 1;
+        record["signature"] = json!(BASE64.encode(&bytes));
+        Ok(())
+    }
+
+    #[test]
+    fn staged_successor_checks_election_and_every_hybrid_vote_before_seal() -> Result<()> {
+        let f = Fixture::new()?;
+        let mut journal = f.open()?;
+        let parent = journal.progress()?;
+        let p = journal.propose(&parent, std::slice::from_ref(&f.payment), None, 1)?;
+        assert_eq!(p, f.proposal(1)?);
+        let hash = p["hash"].as_str().unwrap();
+        assert!(journal.seal(hash, vec![]).is_err());
+        assert!(journal.vote(&f.voters[0], 2, LIVE, &[], &p, 1).is_err());
+        assert!(journal.pending().is_none());
+        let vote = journal.vote(&f.voters[0], 1, LIVE, &[], &p, 1)?;
+        let block = f.certify(&p, vote)?;
+        let votes = block["votes"].as_array().unwrap();
+        assert!(journal.seal(&"a".repeat(64), votes.clone()).is_err());
+        assert!(journal.seal(hash, votes[..2].to_vec()).is_err());
+        for offset in [1, 38973] {
+            let mut changed = votes.clone();
+            mutate_signature(&mut changed[2], offset)?;
+            assert!(journal.seal(hash, changed).is_err());
+        }
+        assert_eq!(journal.pending(), Some(&p));
+        assert_eq!(journal.progress()?.tip, parent.tip);
+        drop(journal);
+        let mut reopened = f.open()?;
+        assert_eq!(reopened.seal(hash, votes.clone())?.tip, hash);
+        assert!(reopened.pending().is_none());
+        assert!(reopened.seal(hash, votes.clone()).is_err());
+        assert!(
+            reopened
+                .propose(&parent, std::slice::from_ref(&f.payment), None, 2)
+                .is_err()
+        );
+        drop(reopened);
+        assert_eq!(f.open()?.block(1)?, block);
+        Ok(())
+    }
+
+    #[test]
+    fn valid_quorum_cannot_reuse_a_prepared_state_with_changed_wallet_signatures() -> Result<()> {
+        let f = Fixture::new()?;
+        let mut journal = f.open()?;
+        let p = f.proposal(1)?;
+        let vote = journal.vote(&f.voters[0], 1, LIVE, &[], &p, 1)?;
+        for offset in [1, 38973] {
+            let mut changed = p.clone();
+            mutate_signature(&mut changed["txs"][0], offset)?;
+            changed.as_object_mut().unwrap().remove("hash");
+            let hash = digest("BLOCK", &changed)?;
+            changed["hash"] = json!(hash);
+            let sig = f.voters[0].sign_envelope(&vote_message(1, &hash))?;
+            let alternate = f.certify(&changed, json!({"id":1,"signature":BASE64.encode(&sig)}))?;
+            assert!(journal.commit(alternate).is_err());
+            assert_eq!(journal.progress()?.height, 0);
+            assert_eq!(journal.pending(), Some(&p));
+            journal.vote(&f.voters[0], 1, LIVE, &[], &p, 1)?;
+        }
+        assert_eq!(journal.commit(f.certify(&p, vote)?)?.height, 1);
         Ok(())
     }
 }

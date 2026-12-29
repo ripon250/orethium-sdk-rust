@@ -97,6 +97,29 @@ fn check_election(
     Ok(())
 }
 
+// Private, single-use execution result. Only this replica can produce it from
+// its current parent. Never accept state supplied by a peer, the wallet or a
+// disk checkpoint. Keep the full transaction values, including both signatures,
+// so even a matching identifier alone can never select a cached result.
+struct Prepared {
+    proposal: Block,
+    next: Value,
+}
+
+impl Prepared {
+    fn matches(&self, block: &Block) -> bool {
+        let p = &self.proposal;
+        block.handoff.is_none()
+            && p.handoff.is_none()
+            && block.hash == p.hash
+            && block.prev_hash == p.prev_hash
+            && block.height == p.height
+            && block.timestamp == p.timestamp
+            && block.state_root == p.state_root
+            && block.txs == p.txs
+    }
+}
+
 /// In-memory state can only be initialized at pinned genesis. Reopen by
 /// replaying the certified archive, never by trusting an unverified snapshot.
 pub struct Replica {
@@ -104,6 +127,7 @@ pub struct Replica {
     state: Value,
     head: Progress,
     pub(crate) recent: Option<crate::rpc::Recent>,
+    prepared: Option<Prepared>,
     timestamp: u64,
 }
 
@@ -149,6 +173,7 @@ impl Replica {
             state,
             head,
             recent: None,
+            prepared: None,
             timestamp: 0,
         })
     }
@@ -228,6 +253,19 @@ impl Replica {
         body: Value,
         now: u64,
     ) -> Result<(String, String)> {
+        let block = self.inspect(proposer, eligible, locks, body, now)?;
+        self.execute(&block)?;
+        Ok((block.hash, block.state_root))
+    }
+
+    fn inspect(
+        &self,
+        proposer: u8,
+        eligible: &[u8],
+        locks: &[u8],
+        body: Value,
+        now: u64,
+    ) -> Result<Block> {
         let proposal: Proposal =
             serde_json::from_value(body).map_err(|_| "Invalid unsigned proposal fields")?;
         let block = Block::from(proposal);
@@ -240,8 +278,74 @@ impl Replica {
             now,
         )?;
         self.check_header(&block)?;
-        self.execute(&block)?;
-        Ok((block.hash, block.state_root))
+        Ok(block)
+    }
+
+    // Validate election and time on every attempt, even for a repeated
+    // proposal. A cache hit replaces only deterministic execution, never the
+    // reservation, signer authorization, quorum or certificate checks.
+    pub(crate) fn prepare_proposal(
+        &mut self,
+        proposer: u8,
+        eligible: &[u8],
+        locks: &[u8],
+        body: Value,
+        now: u64,
+    ) -> Result<(String, String)> {
+        let block = self.inspect(proposer, eligible, locks, body, now)?;
+        let result = (block.hash.clone(), block.state_root.clone());
+        if self.prepared.as_ref().is_none_or(|p| !p.matches(&block)) {
+            let next = self.execute(&block)?;
+            self.prepared = block.handoff.is_none().then_some(Prepared {
+                proposal: block,
+                next,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Produce a local proposal under the journal lock. The same private
+    /// successor can be reused at reservation and finality. Only ordinary
+    /// transaction blocks are staged. Roster changes always execute afresh.
+    #[cfg(feature = "node")]
+    pub(crate) fn propose(
+        &mut self,
+        head: &Progress,
+        txs: &[Value],
+        handoff: Option<&Value>,
+        now: u64,
+    ) -> Result<Value> {
+        if self.head.tip != head.tip || self.head.height != head.height {
+            return Err("Proposal parent changed".into());
+        }
+        let height = head.height.checked_add(1).ok_or("Height overflow")?;
+        let timestamp = now.max(self.timestamp.saturating_add(1));
+        let transition = handoff.cloned().map(serde_json::from_value).transpose()?;
+        let next = apply_candidate(&self.state, txs, height, timestamp, transition.as_ref())?;
+        let mut block = Block {
+            height,
+            timestamp,
+            txs: txs.to_vec(),
+            prev_hash: head.tip.clone(),
+            hash: String::new(),
+            state_root: state_root(&next)?,
+            votes: vec![],
+            handoff: transition,
+        };
+        let mut body = block.body();
+        // A handoff must retain the precise representation approved by the
+        // operator. Deserialization may otherwise omit a default-valued field.
+        if let Some(change) = handoff {
+            body["handoff"] = change.clone();
+        }
+        block.hash = digest("BLOCK", &body)?;
+        body["hash"] = json!(block.hash);
+        self.check_header(&block)?;
+        self.prepared = block.handoff.is_none().then_some(Prepared {
+            proposal: block,
+            next,
+        });
+        Ok(body)
     }
 
     /// Commit a certified successor. No local clock or live peer availability
@@ -274,7 +378,15 @@ impl Replica {
     ) -> Result<Progress> {
         self.check_header(&block)?;
         verify_votes(&block, &self.keys)?;
-        let next = self.execute(&block)?;
+        let next = match self.prepared.take() {
+            Some(p) if p.matches(&block) => {
+                if state_root(&p.next)? != block.state_root {
+                    return Err("Prepared state commitment mismatch".into());
+                }
+                p.next
+            }
+            _ => self.execute(&block)?,
+        };
         let head = Progress {
             height: block.height,
             tip: block.hash,
@@ -419,7 +531,7 @@ fn request(replica: &mut Option<Replica>, pin: &str, raw: &[u8]) -> Result<Value
                 .duration_since(UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?;
-            let (hash, root) = replica.check_proposal(proposer, &eligible, &locks, block, now)?;
+            let (hash, root) = replica.prepare_proposal(proposer, &eligible, &locks, block, now)?;
             let mut reply = success(&replica.head)?;
             reply["candidate"] = Value::String(hash);
             reply["candidateRoot"] = Value::String(root);

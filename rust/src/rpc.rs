@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Read, Write};
 #[path = "reader.rs"]
 mod gateway;
 #[cfg(feature = "node")]
-pub use gateway::reader;
+pub use gateway::{reader, writer};
 
 #[path = "recent.rs"]
 mod recent;
@@ -72,7 +72,7 @@ impl Sources {
         })
     }
 
-    fn refresh(&mut self) -> Result<()> {
+    fn refresh(&mut self) -> Result<u16> {
         let progress = self.replica.progress()?;
         let mut peers = Vec::new();
         for (idx, client) in self.clients.iter().enumerate() {
@@ -88,7 +88,7 @@ impl Sources {
         peers.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
         for (_, idx) in peers {
             if self.replica.sync(&self.clients[idx]).is_ok() {
-                return Ok(());
+                return Ok(self.clients[idx].port);
             }
         }
         Err("No synchronized source".into())
